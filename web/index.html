@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QSwap · QSC ↔ USDC / USDT atomic swap</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo">⇄</div>
+        <div>
+          <div class="brand-name">QSwap</div>
+          <div class="brand-sub" data-i18n="QSC ↔ USDC / USDT atomic swap">QSC ↔ USDC / USDT atomic swap</div>
+        </div>
+      </div>
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="swap" type="button" data-i18n="Swap">Swap</button>
+        <button class="tab" data-tab="maker" type="button" hidden data-i18n="Maker desk">Maker desk</button>
+        <button class="tab" data-tab="history" type="button" data-i18n="History">History</button>
+      </nav>
+      <div class="top-actions">
+        <select class="lang-select" id="langSelect" aria-label="Language">
+          <option value="en">English</option>
+          <option value="zh">中文</option>
+        </select>
+        <div class="net" id="netBadge"><span class="dot down"></span><span data-i18n="connecting…">connecting…</span></div>
+        <button class="link" id="logoutBtn" type="button" hidden data-i18n="Log out">Log out</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="view active" id="view-swap">
+        <div class="swap-grid">
+          <div class="card swap-card">
+            <div class="seg" id="dirSeg">
+              <button data-dir="eth_to_qsc" class="active" type="button" data-i18n="USDC / USDT → QSC">USDC / USDT → QSC</button>
+              <button data-dir="qsc_to_eth" type="button" data-i18n="QSC → USDC / USDT">QSC → USDC / USDT</button>
+            </div>
+            <div class="wallet-mode">
+              <div class="wallet-mode-top">
+                <span class="field-label" data-i18n="Ethereum wallet">Ethereum wallet</span>
+                <div class="seg sm" id="ethModeSeg">
+                  <button data-ethmode="app" class="active" type="button" data-i18n="App wallet">App wallet</button>
+                  <button data-ethmode="browser" type="button" data-i18n="Browser wallet">Browser wallet</button>
+                </div>
+              </div>
+              <div id="ethWalletBox"></div>
+            </div>
+            <div class="field">
+              <div class="field-top">
+                <span class="field-label" data-i18n="You send">You send</span>
+                <span class="balance-line"><span data-i18n="Balance">Balance</span>: <span id="balIn">–</span>
+                  <button id="maxBtn" class="link" type="button" data-i18n="Max">Max</button></span>
+              </div>
+              <div class="amount-box">
+                <input id="amountIn" inputmode="decimal" placeholder="0.0"
+                       autocomplete="off" spellcheck="false" aria-label="Amount to send" data-i18n-aria="Amount to send">
+                <select class="token token-select" id="assetIn" aria-label="Asset to send" data-i18n-aria="Asset to send"></select>
+                <span class="token" id="tokenIn" hidden>QSC</span>
+              </div>
+            </div>
+            <div class="swap-arrow"><span>↓</span></div>
+            <div class="field">
+              <div class="field-top">
+                <span class="field-label" data-i18n="You receive">You receive</span>
+                <span class="balance-line" id="limitLine"></span>
+              </div>
+              <div class="amount-box readonly">
+                <input id="amountOut" readonly placeholder="0.0" tabindex="-1" aria-label="Amount to receive" data-i18n-aria="Amount to receive">
+                <span class="token" id="tokenOut">QSC</span>
+                <select class="token token-select" id="assetOut" hidden aria-label="Asset to receive" data-i18n-aria="Asset to receive"></select>
+              </div>
+            </div>
+            <div class="rate-line"><span id="rateLine">–</span><span class="muted" id="timeoutLine"></span></div>
+            <div class="taker-addrs" id="takerAddrs" hidden></div>
+            <details class="contracts">
+              <summary data-i18n="Token contracts">Token contracts</summary>
+              <div class="asset-address" id="assetAddress"></div>
+            </details>
+            <div class="hint" id="formHint" data-i18n="Enter an amount to get a quote.">Enter an amount to get a quote.</div>
+            <button id="startBtn" class="btn primary big" type="button" disabled data-i18n="Start swap">Start swap</button>
+          </div>
+          <div class="card active-card" id="activeSwap"></div>
+        </div>
+      </section>
+
+      <section class="view" id="view-maker">
+        <div class="grid-2">
+          <div class="card">
+            <h3 data-i18n="Quote">Quote</h3>
+            <p class="card-sub" data-i18n="Fixed prices in USDC/USDT per 1 QSC. The user buys QSC at the buy price and sells QSC at the sell price.">Fixed prices in USDC/USDT per 1 QSC. The user buys QSC at the buy price and sells QSC at the sell price.</p>
+            <div class="form-row">
+              <label><span data-i18n="USDC buy price">USDC buy price</span><input id="setUsdcBuy" type="number" step="any" min="0"></label>
+              <label><span data-i18n="USDC sell price">USDC sell price</span><input id="setUsdcSell" type="number" step="any" min="0"></label>
+              <label><span data-i18n="USDT buy price">USDT buy price</span><input id="setUsdtBuy" type="number" step="any" min="0"></label>
+              <label><span data-i18n="USDT sell price">USDT sell price</span><input id="setUsdtSell" type="number" step="any" min="0"></label>
+              <label><span data-i18n="Min QSC">Min QSC</span><input id="setMin" type="number" step="any" min="1000"></label>
+              <label><span data-i18n="Max QSC">Max QSC</span><input id="setMax" type="number" step="any" min="0"></label>
+            </div>
+            <div class="maker-line">
+              <label class="switch-line">
+                <span class="switch"><input type="checkbox" id="autoAccept"><span class="slider"></span></span>
+                <span data-i18n="Auto-accept new orders and settle automatically">Auto-accept new orders and settle automatically</span>
+              </label>
+            </div>
+            <button class="btn primary" id="saveSettings" type="button" data-i18n="Save quote">Save quote</button>
+          </div>
+          <div class="card">
+            <h3 data-i18n="Wallets">Wallets</h3>
+            <p class="card-sub" data-i18n="Local app wallets. Keys stay on this computer.">Local app wallets. Keys stay on this computer.</p>
+            <div id="wallets"></div>
+            <button class="btn ghost" id="fundBtn" type="button" hidden data-i18n="Fund test wallets">Fund test wallets</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3 data-i18n="Maker desk">Maker desk</h3>
+          <p class="card-sub" data-i18n="Orders waiting for the maker and open maker positions.">Orders waiting for the maker and open maker positions.</p>
+          <div id="makerRequests"></div>
+        </div>
+      </section>
+
+      <section class="view" id="view-history">
+        <div class="card">
+          <h3 data-i18n="Swap history">Swap history</h3>
+          <p class="card-sub" data-i18n="All swaps made with this app. Click a row to open it.">All swaps made with this app. Click a row to open it.</p>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th data-i18n="Started">Started</th><th data-i18n="Pair">Pair</th><th data-i18n="Amounts">Amounts</th><th data-i18n="Status">Status</th><th data-i18n="Swap ID">Swap ID</th></tr>
+              </thead>
+              <tbody id="historyBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <div class="login-gate" id="loginGate" hidden>
+    <div class="card login-card">
+      <div class="logo">⇄</div>
+      <div class="lang-row"><select class="lang-select" id="langSelectLogin" aria-label="Language">
+        <option value="en">English</option>
+        <option value="zh">中文</option>
+      </select></div>
+      <h2 data-i18n="Sign in with QSC wallet">Sign in with QSC wallet</h2>
+      <p class="card-sub" data-i18n="Your QSC wallet stays in this browser. You sign in with its key.">Your QSC wallet stays in this browser. You sign in with its key.</p>
+      <div id="qscLoginBody"></div>
+    </div>
+  </div>
+  <div class="login-gate" id="walletGate" hidden>
+    <div class="card login-card wallet-card">
+      <div class="swap-head">
+        <div><h2 data-i18n="Browser Ethereum wallet">Browser Ethereum wallet</h2></div>
+        <button class="link" id="walletClose" type="button" data-i18n="Close">Close</button>
+      </div>
+      <div id="walletBody"></div>
+    </div>
+  </div>
+  <div id="toast" class="toast" role="status"></div>
+  <script src="/i18n.js"></script>
+  <script src="/vendor/ethers.umd.min.js"></script>
+  <script src="/vendor/qsc_pq.js"></script>
+  <script src="/vendor/sphincs.js"></script>
+  <script src="/vendor/wallet_crypto.js"></script>
+  <script src="/vendor/bip39.js"></script>
+  <script src="/qsc_keys.js"></script>
+  <script src="/qsc_wallet.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

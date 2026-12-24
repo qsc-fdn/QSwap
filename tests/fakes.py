@@ -1,0 +1,324 @@
+"""In-memory chain fakes that enforce the swap rules used by the engine."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+
+from qsc.crypto.address import address_from_pk
+from qsc.generated import qsc_pb2
+
+from qsc_swap.crypto import keccak512_bytes, sha256_bytes
+from qsc_swap.eth_side import EthSwap
+from qsc_swap.qsc_side import QscLockInfo
+
+
+class Clock:
+    def __init__(self, now=1_800_000_000):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+class FakeEthKey:
+    def __init__(self, address):
+        self.address = address
+        self.key = b"fake"
+
+
+class FakeQscKey:
+    def __init__(self, address_int):
+        self.address = int(address_int).to_bytes(64, "big")
+        self.qaddress = f"Q{address_int}"
+        self.pk = b"pk"
+        self.scheme = "ml_dsa_44"
+
+
+class _FakePkKey:
+    def __init__(self, address, pk=b"pk"):
+        self.address = bytes(address)
+        self.kind = "PkKey"
+        self.pk = bytes(pk)
+        self.qaddress = ""
+        self.scheme = "ml_dsa_44"
+
+
+class _PreparedTx:
+    def __init__(self, lock_id=None, record_b64=None):
+        self.lock_id = lock_id
+        self.record_b64 = record_b64
+
+
+class FakeQsc:
+    def __init__(self, clock=None, keccak512_height=3200):
+        self.height_value = 10
+        self.locks = {}
+        self.txs = []
+        self.topups = []
+        self.balances = {}
+        self.claim_fee = 1000
+        self.keccak512_height = keccak512_height
+        self.clock = clock
+        self._seq = 0
+        self._pending = {}
+        self._prep_seq = 0
+
+    def height(self):
+        return self.height_value
+
+    def balance(self, address):
+        return int(self.balances.get(bytes(address), 10 ** 18))
+
+    def claim_fee_estimate(self):
+        return int(self.claim_fee)
+
+    def _next_id(self):
+        self._seq += 1
+        label = f"qsc-tx-{self._seq}".encode()
+        if self.height_value >= self.keccak512_height:
+            return hashlib.sha512(label).digest().hex()
+        return hashlib.sha256(label).digest().hex()
+
+    def _hash(self, secret, at_height):
+        if at_height >= self.keccak512_height:
+            return keccak512_bytes(secret)
+        return sha256_bytes(secret)
+
+    def create_lock(self, key, beneficiary, amount, unlock_height,
+                    refund_height, secret_hash, fee=0):
+        if unlock_height <= self.height_value:
+            raise ValueError("unlock not in future")
+        if refund_height <= unlock_height:
+            raise ValueError("bad window")
+        if secret_hash and len(secret_hash) != (
+                64 if self.height_value >= self.keccak512_height else 32):
+            raise ValueError("wrong secret hash rule for this height")
+        lock_id = self._next_id()
+        self.locks[lock_id] = {
+            "sender": key.address, "beneficiary": bytes(beneficiary),
+            "amount": int(amount), "unlock_height": int(unlock_height),
+            "refund_height": int(refund_height),
+            "secret_hash": bytes(secret_hash), "status": "open",
+            "hash_at_height": self.height_value + 1, "secret_hex": None,
+        }
+        record = qsc_pb2.TimelockRecord(
+            timelock=bytes.fromhex(lock_id), sender=key.address,
+            beneficiary=bytes(beneficiary), escrow=b"\x07" * 64,
+            amount=int(amount), unlock_height=int(unlock_height),
+            refund_height=int(refund_height), secret_hash=bytes(secret_hash))
+        self.txs.append(lock_id)
+        return lock_id, base64.b64encode(
+            record.SerializeToString(deterministic=True)).decode("ascii")
+
+    def claim_lock(self, key, lock_id_hex, record_b64, secret, fee=0):
+        lock = self.locks[lock_id_hex]
+        if lock["status"] != "open":
+            raise ValueError("not open")
+        if key.address != lock["beneficiary"]:
+            raise ValueError("only beneficiary may claim")
+        if not (lock["unlock_height"] <= self.height_value < lock["refund_height"]):
+            raise ValueError("outside claim window")
+        if self._hash(secret, lock["hash_at_height"]) != lock["secret_hash"]:
+            raise ValueError("wrong secret")
+        lock["status"] = "claimed"
+        lock["secret_hex"] = secret.hex()
+        tx = self._next_id()
+        self.txs.append(tx)
+        return tx
+
+    def refund_lock(self, key, lock_id_hex, record_b64, fee=0):
+        lock = self.locks[lock_id_hex]
+        if key.address != lock["sender"]:
+            raise ValueError("only sender may refund")
+        if self.height_value < lock["refund_height"]:
+            raise ValueError("refund height not reached")
+        lock["status"] = "refunded"
+        tx = self._next_id()
+        self.txs.append(tx)
+        return tx
+
+    def transfer(self, key, to_address, amount, fee=0):
+        self.topups.append((bytes(to_address), int(amount)))
+        tx = self._next_id()
+        self.txs.append(tx)
+        return tx
+
+    # ---- browser wallet prepare / submit ----------------------------
+    def _hold(self, kind, args):
+        self._prep_seq += 1
+        token = f"prep-{kind}-{self._prep_seq}"
+        self._pending[token] = (kind, args)
+        return {"tx": token, "hash": "00" * 32, "nonce": 1, "fee": 0,
+                "size": 100}
+
+    def prepare_create_lock(self, pk, scheme, beneficiary, amount,
+                            unlock_height, refund_height, secret_hash,
+                            fee=0):
+        return self._hold("create", (bytes(pk), bytes(beneficiary), amount,
+                                     unlock_height, refund_height,
+                                     bytes(secret_hash)))
+
+    def prepare_claim_lock(self, pk, scheme, lock_id_hex, record_b64,
+                           secret, fee=0):
+        return self._hold("claim", (bytes(pk), lock_id_hex, record_b64,
+                                    bytes(secret)))
+
+    def prepare_refund_lock(self, pk, scheme, lock_id_hex, record_b64,
+                            fee=0):
+        return self._hold("refund", (bytes(pk), lock_id_hex, record_b64))
+
+    def submit_signed(self, tx_b64, signature_hex, confirmations=None):
+        self.last_submit_confirmations = confirmations
+        kind, args = self._pending.pop(tx_b64)
+        if kind == "create":
+            pk, beneficiary, amount, unlock, refund, secret_hash = args
+            key = _FakePkKey(address_from_pk(pk), pk)
+            lock_id, rec = self.create_lock(
+                key, beneficiary, amount, unlock, refund, secret_hash)
+            return lock_id, _PreparedTx(lock_id, rec)
+        pk, lock_id, record_b64 = args[:3]
+        key = _FakePkKey(address_from_pk(pk), pk)
+        if kind == "claim":
+            tx = self.claim_lock(key, lock_id, record_b64, args[3])
+        else:
+            tx = self.refund_lock(key, lock_id, record_b64)
+        return tx, _PreparedTx()
+
+    def lock_record_from_tx(self, tx):
+        return tx.lock_id, tx.record_b64
+
+    def lock_status(self, lock_id_hex, from_height=None, record_b64=None):
+        lock = self.locks.get(lock_id_hex)
+        if lock is None:
+            return QscLockInfo("unknown", 0)
+        return QscLockInfo(lock["status"], 11, lock.get("secret_hex"))
+
+
+class FakeEth:
+    def __init__(self, clock):
+        self.clock = clock
+        self.swaps = {}
+        self.token_balances = {}
+        self.eth_balances = {}
+        self.lock_fee = 0
+        self.settlement_fee = 0
+        self.tx_info = {}
+        self._seq = 0
+
+    def balance(self, address):
+        return int(self.eth_balances.get(str(address).lower(), 10 ** 19))
+
+    def lock_fee_upper_bound(self, token, owner, amount_units):
+        return int(self.lock_fee)
+
+    def settlement_fee_upper_bound(self):
+        return int(self.settlement_fee)
+
+    def _next_id(self):
+        self._seq += 1
+        return "0x" + hashlib.sha256(f"eth-tx-{self._seq}".encode()).hexdigest()
+
+    def lock_native(self, key, hashlock_hex, recipient, amount_wei,
+                    timeout_unix):
+        if hashlock_hex in self.swaps:
+            raise ValueError("hashlock reuse")
+        self.swaps[hashlock_hex] = {
+            "initiator": key.address, "recipient": recipient,
+            "token": "0x" + "0" * 40,
+            "amount": int(amount_wei), "timeout": int(timeout_unix),
+            "status": "open", "preimage": "0x" + "0" * 64,
+        }
+        return self._next_id()
+
+    def lock_token(self, key, hashlock_hex, recipient, token, amount_units,
+                   timeout_unix):
+        if hashlock_hex in self.swaps:
+            raise ValueError("hashlock reuse")
+        self.swaps[hashlock_hex] = {
+            "initiator": key.address, "recipient": recipient,
+            "token": token, "amount": int(amount_units),
+            "timeout": int(timeout_unix), "status": "open",
+            "preimage": "0x" + "0" * 64,
+        }
+        return self._next_id()
+
+    def get_swap(self, hashlock_hex):
+        s = self.swaps.get(hashlock_hex)
+        if s is None:
+            return EthSwap("", "", "0x" + "0" * 40, 0, 0, "none", "0x" + "0" * 64)
+        return EthSwap(s["initiator"], s["recipient"],
+                       s.get("token", "0x" + "0" * 40),
+                       s["amount"], s["timeout"], s["status"], s["preimage"])
+
+    def claim(self, key, hashlock_hex, preimage_hex):
+        s = self.swaps[hashlock_hex]
+        if s["status"] != "open":
+            raise ValueError("not open")
+        if self.clock() >= s["timeout"]:
+            raise ValueError("timed out")
+        pre = bytes.fromhex(preimage_hex.removeprefix("0x"))
+        if sha256_bytes(pre).hex() != hashlock_hex:
+            raise ValueError("wrong preimage")
+        s["status"] = "claimed"
+        s["preimage"] = "0x" + pre.hex()
+        tx = self._next_id()
+        self.tx_info[tx] = {"kind": "claim",
+                            "from": str(key.address).lower(),
+                            "hashlock": str(hashlock_hex).lower().removeprefix("0x")}
+        return tx
+
+    def refund(self, key, hashlock_hex):
+        s = self.swaps[hashlock_hex]
+        if s["status"] != "open" or self.clock() < s["timeout"]:
+            raise ValueError("refund not allowed")
+        s["status"] = "refunded"
+        tx = self._next_id()
+        self.tx_info[tx] = {"kind": "refund",
+                            "from": str(key.address).lower(),
+                            "hashlock": str(hashlock_hex).lower().removeprefix("0x")}
+        return tx
+
+    def check_settle_tx(self, tx_hash, expected_from, hashlock_hex, kind):
+        info = self.tx_info.get(tx_hash)
+        if info is None:
+            raise ValueError("ETH transaction not found")
+        if info["kind"] != kind:
+            raise ValueError(f"ETH transaction is not a {kind}")
+        if info["from"] != str(expected_from).lower():
+            raise ValueError("ETH transaction sender does not match")
+        if info["hashlock"] != str(hashlock_hex).lower().removeprefix("0x"):
+            raise ValueError("ETH transaction hashlock does not match")
+
+    def token_balance(self, token, owner):
+        key = (str(token).lower(), str(owner).lower())
+        if key in self.token_balances:
+            return int(self.token_balances[key])
+        return int(self.token_balances.get(str(token).lower(), 0))
+
+    # ---- unsigned requests for a browser wallet ----------------------
+    def _request(self, data_hex, value=0, **kwargs):
+        return {"to": "0x" + "0" * 40, "data": data_hex,
+                "value": str(int(value)), "chain_id": 11155111}
+
+    def lock_request(self, hashlock_hex, recipient, amount_wei, timeout_unix,
+                     token=None, owner=None):
+        if token and token.lower() != "0x" + "0" * 40:
+            req = self._request("0x" + "11" * 4, 0)
+            req["token"] = token
+            req["approvals"] = [
+                {"to": token, "data": "0x" + "44" * 4,
+                 "value": "0", "chain_id": 11155111}]
+            return req
+        return self._request("0x" + "11" * 4, amount_wei)
+
+    def claim_request(self, hashlock_hex, preimage_hex, from_addr=None):
+        return self._request("0x" + "22" * 4)
+
+    def refund_request(self, hashlock_hex, from_addr=None):
+        return self._request("0x" + "33" * 4)
+
+    def wait_receipt(self, txhash_hex, timeout=300.0, poll=1.0,
+                     confirmations=None):
+        self.last_wait_confirmations = confirmations
+        return {"status": "0x1", "blockNumber": "0x1"}

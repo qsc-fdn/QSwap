@@ -1,0 +1,356 @@
+"""Command line for the QSC <-> ETH swap MVP."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from decimal import Decimal
+
+from eth_account import Account
+
+from . import __version__
+from .config import load_config
+from .crypto import (eth_to_wei, qsc_to_shor, shor_to_qsc, wei_to_eth)
+from .eth_side import build_eth_htlc
+from .maker import fetch_quote, make_quote, serve_quote
+from .qsc_side import QscChain, generate_qsc_key, load_qsc_key, save_qsc_key
+from .state import SwapStore
+from .swap import SwapEngine
+
+
+def _state_dir(args) -> str:
+    return args.state_dir or os.path.expanduser("~/.qsc_swap/state")
+
+
+def _qsc_key(args):
+    if not getattr(args, "qsc_key", None):
+        raise SystemExit("--qsc-key is required")
+    return load_qsc_key(args.qsc_key)
+
+
+def _eth_key(args):
+    if getattr(args, "eth_key_file", None):
+        data = json.loads(open(args.eth_key_file).read())
+        return Account.from_key(data["private_key"])
+    raw = getattr(args, "eth_key", None) or os.environ.get("ETH_PRIVATE_KEY")
+    if not raw:
+        raise SystemExit("--eth-key or --eth-key-file is required")
+    return Account.from_key(raw)
+
+
+def _build(args):
+    cfg = load_config(args.network, getattr(args, "config", None))
+    if getattr(args, "eth_rpc", None):
+        cfg.eth_rpc = args.eth_rpc
+    if getattr(args, "qsc_node", None):
+        cfg.qsc_node = args.qsc_node
+    qsc = QscChain(cfg.qsc_node, cfg.qsc_keccak512_height, cfg.qsc_confirmations)
+    eth = build_eth_htlc(cfg, _state_dir(args))
+    engine = SwapEngine(qsc, eth, SwapStore(_state_dir(args)), cfg,
+                        qsc_key=_qsc_key(args), eth_key=_eth_key(args))
+    return engine
+
+
+def _print(obj) -> None:
+    if hasattr(obj, "__dict__") and not isinstance(obj, (dict, list)):
+        from dataclasses import asdict
+        print(json.dumps(asdict(obj), default=str, indent=2))
+    else:
+        print(json.dumps(obj, default=str, indent=2))
+
+
+def _order_json(record) -> dict:
+    return {
+        "hash_eth": record.hash_eth_hex, "hash_qsc": record.hash_qsc_hex,
+        "amount_eth_wei": record.amount_eth_wei,
+        "amount_qsc_shor": record.amount_qsc_shor,
+        "taker_eth": record.taker_eth, "maker_eth": record.maker_eth,
+        "taker_qsc": record.taker_qsc, "maker_qsc": record.maker_qsc,
+        "qsc_unlock_height": record.qsc_unlock_height,
+        "qsc_refund_height": record.qsc_refund_height,
+        "eth_timeout": record.eth_timeout,
+        "eth_lock_tx": record.eth_lock_tx,
+        "qsc_lock_tx": record.qsc_lock_tx,
+        "qsc_record_b64": record.qsc_lock_record_b64,
+    }
+
+
+def _write_order(path: str | None, payload: dict) -> None:
+    text = json.dumps(payload, indent=2)
+    if path:
+        with open(path, "w") as fh:
+            fh.write(text)
+        print(path)
+    else:
+        print(text)
+
+
+def cmd_keygen(args):
+    key = generate_qsc_key(args.scheme)
+    out = args.out or "qsc_key.json"
+    save_qsc_key(key, out)
+    _print({"qsc_key": out, "qsc_address": key.qaddress,
+            "scheme": key.scheme})
+
+
+def cmd_address(args):
+    key = _qsc_key(args)
+    out = {"qsc_address": key.qaddress, "qsc_address_hex": key.address.hex()}
+    if args.eth_key or args.eth_key_file or os.environ.get("ETH_PRIVATE_KEY"):
+        out["eth_address"] = _eth_key(args).address
+    _print(out)
+
+
+def cmd_quote(args):
+    q = make_quote(args.rate, args.min_qsc, args.max_qsc, args.maker_qsc,
+                   args.maker_eth, args.ttl)
+    if args.serve:
+        host, _, port = args.serve.partition(":")
+        _print({"serving": args.serve, "quote": json.loads(json.dumps(q.__dict__))})
+        serve_quote(q, host or "127.0.0.1", int(port or 8095))
+        return
+    _print(q)
+
+
+def cmd_show_quote(args):
+    _print(fetch_quote(args.url))
+
+
+def cmd_taker_eth(args):
+    engine = _build(args)
+    record = engine.taker_lock_eth(
+        eth_to_wei(args.amount_eth), qsc_to_shor(args.amount_qsc),
+        args.maker_eth, args.maker_qsc)
+    _write_order(args.order_out, _order_json(record))
+
+
+def cmd_taker_claim_qsc(args):
+    engine = _build(args)
+    store = engine.store
+    record = store.load(args.swap_id)
+    with open(args.record_file) as fh:
+        record_b64 = fh.read().strip()
+    engine.taker_claim_qsc(record, args.lock_tx, record_b64)
+    _print(record)
+
+
+def cmd_maker_eth(args):
+    engine = _build(args)
+    with open(args.order) as fh:
+        o = json.load(fh)
+    if not args.trust_order_hashes:
+        _check_cli_hash_link(o.get("hash_eth"), o.get("hash_qsc"))
+    record = engine.maker_lock_qsc(
+        o["hash_eth"], o["hash_qsc"], o["taker_eth"], o["taker_qsc"],
+        int(o["amount_eth_wei"]), int(o["amount_qsc_shor"]),
+        int(o["qsc_unlock_height"]), int(o["qsc_refund_height"]),
+        trusted_hash_link=args.trust_order_hashes,
+        eth_lock_tx=o.get("eth_lock_tx"))
+    _write_order(args.order_out or f"{record.id}.accept.json", {
+        "swap_id": record.id, "qsc_lock_tx": record.qsc_lock_tx,
+        "qsc_record_b64": record.qsc_lock_record_b64, **o_readable(record)})
+
+
+def _check_cli_hash_link(hash_eth_hex, hash_qsc_hex) -> None:
+    """Reject untrusted orders whose hashes cannot be linked.
+
+    QSC uses Keccak-512 after its hash fork and Ethereum uses SHA-256, so a
+    CLI maker cannot prove the two hashes share one secret. The web app
+    generates both hashes itself and marks them trusted.
+    """
+    try:
+        he = bytes.fromhex(hash_eth_hex)
+        hq = bytes.fromhex(hash_qsc_hex)
+    except (TypeError, ValueError):
+        raise SystemExit("order has invalid hashlocks")
+    if not (len(he) == 32 and len(hq) == 32 and he == hq):
+        raise SystemExit(
+            "cannot verify that the order hashlocks use one secret "
+            "(post-fork QSC Keccak-512 vs ETH SHA-256); pass "
+            "--trust-order-hashes only for a taker you trust")
+
+
+def o_readable(record) -> dict:
+    return {"direction": record.direction, "role": record.role,
+            "amount_eth_wei": record.amount_eth_wei,
+            "amount_qsc_shor": record.amount_qsc_shor}
+
+
+def cmd_taker_qsc(args):
+    engine = _build(args)
+    record = engine.taker_lock_qsc(
+        qsc_to_shor(args.amount_qsc), eth_to_wei(args.amount_eth),
+        args.maker_qsc, args.maker_eth)
+    _write_order(args.order_out, _order_json(record))
+
+
+def cmd_maker_qsc(args):
+    engine = _build(args)
+    with open(args.order) as fh:
+        o = json.load(fh)
+    if not args.trust_order_hashes:
+        _check_cli_hash_link(o.get("hash_eth"), o.get("hash_qsc"))
+    record = engine.maker_lock_eth(
+        o["hash_eth"], o["hash_qsc"], o["taker_eth"], o["taker_qsc"],
+        int(o["amount_eth_wei"]), int(o["amount_qsc_shor"]),
+        o["qsc_lock_tx"], o["qsc_record_b64"],
+        trusted_hash_link=args.trust_order_hashes)
+    _print({"swap_id": record.id, "eth_lock_tx": record.eth_lock_tx})
+
+
+def cmd_claim_eth(args):
+    engine = _build(args)
+    record = engine.store.load(args.swap_id)
+    engine.taker_claim_eth(record)
+    _print(record)
+
+
+def cmd_settle(args):
+    engine = _build(args)
+    record = engine.store.load(args.swap_id)
+    deadline = time.time() + (args.watch or 0)
+    while True:
+        if record.direction == "eth_to_qsc":
+            record = engine.maker_settle_a(record)
+        else:
+            record = engine.maker_settle_b(record)
+        if record.status in ("complete", "refunded") or time.time() >= deadline:
+            break
+        time.sleep(args.poll)
+    _print(record)
+
+
+def cmd_refund(args):
+    engine = _build(args)
+    record = engine.store.load(args.swap_id)
+    if record.direction == "eth_to_qsc":
+        record = engine.taker_refund_eth(record)
+    else:
+        record = engine.taker_refund_qsc(record)
+    _print(record)
+
+
+def cmd_show(args):
+    store = SwapStore(_state_dir(args))
+    _print(store.load(args.swap_id))
+
+
+def cmd_list(args):
+    store = SwapStore(_state_dir(args))
+    rows = [{"id": r.id, "direction": r.direction, "role": r.role,
+             "status": r.status, "eth_wei": r.amount_eth_wei,
+             "qsc_shor": r.amount_qsc_shor} for r in store.list()]
+    _print(rows)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="qsc-swap",
+                                description="QSC <-> ETH atomic swap MVP")
+    p.add_argument("--version", action="version", version=__version__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    g = argparse.ArgumentParser(add_help=False)
+    g.add_argument("--network", default="sepolia")
+    g.add_argument("--config", default=None)
+    g.add_argument("--state-dir", default=None)
+    g.add_argument("--qsc-node", default=None)
+    g.add_argument("--eth-rpc", default=None)
+    g.add_argument("--qsc-key", default=None)
+    g.add_argument("--eth-key", default=None)
+    g.add_argument("--eth-key-file", default=None)
+
+    s = sub.add_parser("keygen", help="generate a QSC key file")
+    s.add_argument("--out", default=None)
+    s.add_argument("--scheme", default="ml_dsa_44")
+    s.set_defaults(func=cmd_keygen)
+
+    s = sub.add_parser("address", parents=[g])
+    s.set_defaults(func=cmd_address)
+
+    s = sub.add_parser("quote", help="print or serve a maker quote")
+    s.add_argument("--rate", type=float, required=True,
+                   help="QSC per 1 ETH")
+    s.add_argument("--min-qsc", type=float, default=1.0)
+    s.add_argument("--max-qsc", type=float, default=100000.0)
+    s.add_argument("--maker-qsc", required=True)
+    s.add_argument("--maker-eth", required=True)
+    s.add_argument("--ttl", type=int, default=300)
+    s.add_argument("--serve", default=None, help="host:port")
+    s.set_defaults(func=cmd_quote)
+
+    s = sub.add_parser("show-quote", parents=[g])
+    s.add_argument("--url", required=True)
+    s.set_defaults(func=cmd_show_quote)
+
+    s = sub.add_parser("taker-eth", parents=[g],
+                       help="ETH -> QSC: lock ETH and print order JSON")
+    s.add_argument("--amount-eth", required=True)
+    s.add_argument("--amount-qsc", required=True)
+    s.add_argument("--maker-eth", required=True)
+    s.add_argument("--maker-qsc", required=True)
+    s.add_argument("--order-out", default=None)
+    s.set_defaults(func=cmd_taker_eth)
+
+    s = sub.add_parser("taker-claim-qsc", parents=[g])
+    s.add_argument("--swap-id", required=True)
+    s.add_argument("--lock-tx", required=True)
+    s.add_argument("--record-file", required=True)
+    s.set_defaults(func=cmd_taker_claim_qsc)
+
+    s = sub.add_parser("maker-eth", parents=[g],
+                       help="ETH -> QSC: accept taker order and lock QSC")
+    s.add_argument("--order", required=True)
+    s.add_argument("--order-out", default=None)
+    s.add_argument("--trust-order-hashes", action="store_true",
+                   help="accept an order whose hashes cannot be linked")
+    s.set_defaults(func=cmd_maker_eth)
+
+    s = sub.add_parser("taker-qsc", parents=[g],
+                       help="QSC -> ETH: lock QSC and print order JSON")
+    s.add_argument("--amount-qsc", required=True)
+    s.add_argument("--amount-eth", required=True)
+    s.add_argument("--maker-qsc", required=True)
+    s.add_argument("--maker-eth", required=True)
+    s.add_argument("--order-out", default=None)
+    s.set_defaults(func=cmd_taker_qsc)
+
+    s = sub.add_parser("maker-qsc", parents=[g],
+                       help="QSC -> ETH: accept taker order and lock ETH")
+    s.add_argument("--order", required=True)
+    s.add_argument("--trust-order-hashes", action="store_true",
+                   help="accept an order whose hashes cannot be linked")
+    s.set_defaults(func=cmd_maker_qsc)
+
+    s = sub.add_parser("claim-eth", parents=[g])
+    s.add_argument("--swap-id", required=True)
+    s.set_defaults(func=cmd_claim_eth)
+
+    s = sub.add_parser("settle", parents=[g])
+    s.add_argument("--swap-id", required=True)
+    s.add_argument("--watch", type=float, default=0)
+    s.add_argument("--poll", type=float, default=2.0)
+    s.set_defaults(func=cmd_settle)
+
+    s = sub.add_parser("refund", parents=[g])
+    s.add_argument("--swap-id", required=True)
+    s.set_defaults(func=cmd_refund)
+
+    s = sub.add_parser("show", parents=[g])
+    s.add_argument("--swap-id", required=True)
+    s.set_defaults(func=cmd_show)
+
+    s = sub.add_parser("list", parents=[g])
+    s.set_defaults(func=cmd_list)
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    args.func(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

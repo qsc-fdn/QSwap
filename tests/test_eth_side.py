@@ -1,0 +1,456 @@
+import pytest
+from eth_abi import decode, encode
+from eth_account import Account
+
+from qsc_swap.config import load_config
+from qsc_swap.crypto import generate_secret, eth_hashlock
+from qsc_swap.eth_side import (
+    ALLOWANCE, APPROVE, BALANCE_OF, CLAIM, GARDEN_INITIATE, GARDEN_ORDERS,
+    GARDEN_REDEEM, GARDEN_REDEEMED_TOPIC, GARDEN_REFUND, GARDEN_REFUNDED_TOPIC,
+    GET_SWAP, LOCK_NATIVE, LOCK_TOKEN, MAX_TOKEN_APPROVAL, REFUND,
+    SETTLEMENT_GAS_BUFFER, EthHTLC, EthTxError, GardenHTLC, approve_data,
+    build_eth_htlc, garden_order_id, selector)
+
+
+def test_selectors_and_calldata_shape():
+    assert len(selector(LOCK_NATIVE)) == 4
+    assert selector(LOCK_NATIVE) != selector(CLAIM)
+    assert selector(REFUND) != selector(GET_SWAP)
+
+
+class FakeRpc(EthHTLC):
+    def __init__(self, **kw):
+        super().__init__("http://fake", "0x" + "1" * 40, 11155111, 1)
+        self.calls = []
+        self.swap_tuple = None
+        self.allowance = 0
+        self.balance = 0
+
+    def rpc(self, method, params):
+        self.calls.append((method, params))
+        if method == "eth_estimateGas":
+            return "0x10000"
+        if method == "eth_getTransactionCount":
+            return "0x5"
+        if method == "eth_gasPrice":
+            return hex(10 ** 9)
+        if method == "eth_sendRawTransaction":
+            return "0x" + "ab" * 32
+        if method == "eth_call":
+            data = params[0].get("data", "")
+            if data.startswith("0x" + selector(ALLOWANCE).hex()):
+                return "0x" + encode(["uint256"], [self.allowance]).hex()
+            if data.startswith("0x" + selector(BALANCE_OF).hex()):
+                return "0x" + encode(["uint256"], [self.balance]).hex()
+            return "0x" + encode(
+                ["address", "address", "address", "uint256", "uint256",
+                 "uint8", "bytes32"], self.swap_tuple).hex()
+        if method == "eth_blockNumber":
+            return "0x100"
+        if method == "eth_getTransactionReceipt":
+            return {"status": "0x1", "blockNumber": "0xff"}
+        raise AssertionError(method)
+
+
+def _signed_sent(rpc, fn):
+    """Run a write call and decode the raw tx it sent."""
+    fn()
+    raw = [p[0] for m, p in rpc.calls
+           if m == "eth_sendRawTransaction"][-1]
+    return raw
+
+
+def test_lock_native_encodes_and_signs():
+    key = Account.from_key(b"\x11" * 32)
+    rpc = FakeRpc()
+    secret = generate_secret()
+    h = "0x" + eth_hashlock(secret).hex()
+    tx_hash = rpc.lock_native(key, h, "0x" + "2" * 40, 10 ** 15, 1900000000)
+    assert tx_hash == "0x" + "ab" * 32
+    estimate = rpc.calls[0][1][0]
+    data = bytes.fromhex(estimate["data"].removeprefix("0x"))
+    assert data[:4] == selector(LOCK_NATIVE)
+    hlock, recipient, timeout = decode(
+        ["bytes32", "address", "uint256"], data[4:])
+    assert hlock == eth_hashlock(secret)
+    assert recipient.lower() == "0x" + "2" * 40
+    assert timeout == 1900000000
+    assert int(estimate["value"], 16) == 10 ** 15
+
+
+def test_claim_encodes_preimage():
+    key = Account.from_key(b"\x22" * 32)
+    rpc = FakeRpc()
+    secret = generate_secret()
+    h = "0x" + eth_hashlock(secret).hex()
+    rpc.claim(key, h, secret.hex())
+    data = bytes.fromhex(rpc.calls[0][1][0]["data"].removeprefix("0x"))
+    assert data[:4] == selector(CLAIM)
+    hlock, pre = decode(["bytes32", "bytes32"], data[4:])
+    assert hlock == eth_hashlock(secret)
+    assert pre == secret
+
+
+def test_lock_token_approves_then_locks():
+    key = Account.from_key(b"\x33" * 32)
+    rpc = FakeRpc()
+    rpc.allowance = 0
+    token = "0x" + "5" * 40
+    recipient = "0x" + "2" * 40
+    secret = generate_secret()
+    h = "0x" + eth_hashlock(secret).hex()
+    rpc.lock_token(key, h, recipient, token, 25_000_000, 1900000000)
+    estimates = [p[0] for m, p in rpc.calls if m == "eth_estimateGas"]
+    assert len(estimates) == 2
+    approve_call, lock_call = estimates
+    assert approve_call["to"].lower() == token
+    approve_raw = bytes.fromhex(approve_call["data"].removeprefix("0x"))
+    assert approve_raw[:4] == selector(APPROVE)
+    spender, amount = decode(["address", "uint256"], approve_raw[4:])
+    assert spender.lower() == rpc.contract.lower()
+    assert amount == MAX_TOKEN_APPROVAL
+    assert lock_call["to"].lower() == rpc.contract.lower()
+    lock_raw = bytes.fromhex(lock_call["data"].removeprefix("0x"))
+    assert lock_raw[:4] == selector(LOCK_TOKEN)
+    hlock, recip, tok, amt, timeout = decode(
+        ["bytes32", "address", "address", "uint256", "uint256"],
+        lock_raw[4:])
+    assert hlock == eth_hashlock(secret)
+    assert recip.lower() == recipient
+    assert tok.lower() == token
+    assert amt == 25_000_000 and timeout == 1900000000
+    assert int(lock_call["value"], 16) == 0
+
+
+def test_lock_token_resets_nonzero_allowance_for_usdt():
+    key = Account.from_key(b"\x44" * 32)
+    rpc = FakeRpc()
+    rpc.allowance = 7
+    token = "0x" + "6" * 40
+    rpc.lock_token(key, "0x" + "ab" * 32, "0x" + "2" * 40, token,
+                   10_000_000, 1900000000)
+    approves = [p[0] for m, p in rpc.calls
+                if m == "eth_estimateGas" and p[0]["to"].lower() == token]
+    amounts = [decode(["address", "uint256"],
+                      bytes.fromhex(c["data"].removeprefix("0x"))[4:])[1]
+               for c in approves]
+    assert amounts == [0, MAX_TOKEN_APPROVAL]
+
+
+def test_lock_request_for_token_has_approval_steps():
+    rpc = FakeRpc()
+    token = "0x" + "6" * 40
+    owner = "0x" + "7" * 40
+    secret = generate_secret()
+    h = "0x" + eth_hashlock(secret).hex()
+    req = rpc.lock_request(h, "0x" + "2" * 40, 10_000_000, 1900000000,
+                           token=token, owner=owner)
+    assert req["value"] == "0"
+    assert req["token"].lower() == token
+    assert len(req["approvals"]) == 1
+    assert req["approvals"][0]["to"].lower() == token
+    assert req["approvals"][0]["data"] == approve_data(
+        rpc.contract, MAX_TOKEN_APPROVAL)
+    assert req["gas_limit"] == str(0x10000 + 100_000)
+    rpc.allowance = 3
+    req = rpc.lock_request(h, "0x" + "2" * 40, 10_000_000, 1900000000,
+                           token=token, owner=owner)
+    assert len(req["approvals"]) == 2
+    assert req["approvals"][0]["data"] == approve_data(rpc.contract, 0)
+    # A previous large approve is enough: no approve tx this time.
+    rpc.allowance = 10_000_000
+    req = rpc.lock_request(h, "0x" + "2" * 40, 10_000_000, 1900000000,
+                           token=token, owner=owner)
+    assert req["approvals"] == []
+
+
+def test_lock_token_skips_approval_when_allowance_is_enough():
+    key = Account.from_key(b"\x45" * 32)
+    rpc = FakeRpc()
+    rpc.allowance = 25_000_000
+    token = "0x" + "6" * 40
+    rpc.lock_token(key, "0x" + "ab" * 32, "0x" + "2" * 40, token,
+                   25_000_000, 1900000000)
+    estimates = [p[0] for m, p in rpc.calls if m == "eth_estimateGas"]
+    assert len(estimates) == 1
+    assert estimates[0]["to"].lower() == rpc.contract.lower()
+
+
+def test_claim_request_sets_settlement_gas_limit():
+    rpc = FakeRpc()
+    secret = generate_secret()
+    h = "0x" + eth_hashlock(secret).hex()
+    req = rpc.claim_request(h, secret.hex(), from_addr="0x" + "7" * 40)
+    assert req["gas_limit"] == str(0x10000 + SETTLEMENT_GAS_BUFFER)
+    ref = rpc.refund_request(h, from_addr="0x" + "7" * 40)
+    assert ref["gas_limit"] == str(0x10000 + SETTLEMENT_GAS_BUFFER)
+
+
+def test_eth_tx_error_keeps_hash_and_raw_on_timeout():
+    class SlowRpc(FakeRpc):
+        def wait_receipt(self, *args, **kwargs):
+            raise TimeoutError("slow block")
+
+    rpc = SlowRpc()
+    key = Account.from_key(b"\x66" * 32)
+    secret = generate_secret()
+    h = "0x" + eth_hashlock(secret).hex()
+    with pytest.raises(EthTxError) as info:
+        rpc.claim(key, h, secret.hex())
+    assert info.value.purpose == "claim"
+    assert info.value.tx_hash == "0x" + "ab" * 32
+    assert info.value.raw_hex and info.value.raw_hex.startswith("0x")
+    # A lost send reply still carries the locally computed tx hash.
+
+    class SendFailRpc(FakeRpc):
+        def rpc(self, method, params):
+            if method == "eth_sendRawTransaction":
+                raise RuntimeError("read timeout")
+            return super().rpc(method, params)
+
+    rpc2 = SendFailRpc()
+    with pytest.raises(EthTxError) as info:
+        rpc2.lock_native(key, h, "0x" + "2" * 40, 10 ** 15, 1900000000)
+    assert info.value.purpose == "lock"
+    assert info.value.tx_hash and info.value.tx_hash.startswith("0x")
+    assert info.value.raw_hex and info.value.raw_hex.startswith("0x")
+
+
+def test_find_lock_tx_scans_recent_blocks():
+    class ScanRpc(FakeRpc):
+        def rpc(self, method, params):
+            if method == "eth_getBlockByNumber":
+                number = int(params[0], 16)
+                txs = []
+                if number == 0xfe:
+                    txs = [
+                        {"to": "0x" + "9" * 40, "input": "0x",
+                         "hash": "0x" + "01" * 32},
+                        {"to": self.contract,
+                         "input": "0x" + selector(LOCK_TOKEN).hex()
+                         + "ab" * 32 + "00" * 64,
+                         "hash": "0x" + "02" * 32},
+                    ]
+                return {"transactions": txs}
+            return super().rpc(method, params)
+
+    rpc = ScanRpc()
+    assert rpc.find_lock_tx("0x" + "ab" * 32, scan_blocks=10) == \
+        "0x" + "02" * 32
+    assert rpc.find_lock_tx("0x" + "cd" * 32, scan_blocks=10) is None
+    assert rpc.find_lock_tx("0x" + "ab" * 32, scan_blocks=1) is None
+
+
+def test_get_swap_decodes_status():
+    secret = generate_secret()
+    rpc = FakeRpc()
+    rpc.swap_tuple = ("0x" + "3" * 40, "0x" + "4" * 40, "0x" + "0" * 40,
+                      10 ** 15, 1900000000, 2, eth_hashlock(secret))
+    swap = rpc.get_swap("0x" + eth_hashlock(secret).hex())
+    assert swap.status == "claimed"
+    assert swap.amount == 10 ** 15
+    assert swap.timeout == 1900000000
+    assert swap.preimage == "0x" + eth_hashlock(secret).hex()
+
+
+GTOKEN = "0x" + "6" * 40
+GHTLC = "0x" + "9" * 40
+GOWNER = "0x" + "7" * 40
+GREDEEMER = "0x" + "2" * 40
+
+
+class FakeGardenRpc(GardenHTLC):
+    def __init__(self, registry_path=None):
+        super().__init__("http://fake", 1, {GTOKEN: GHTLC}, 1,
+                         registry_path=registry_path)
+        self.calls = []
+        self.order_tuple = ("0x" + "0" * 40, "0x" + "0" * 40, 0, 0, 0, 0)
+        self.logs = []
+        self.refund_logs = []
+        self.allowance = 0
+        self.block = 100
+        self.block_ts = 1900000000
+        self.full_block = None
+
+    def rpc(self, method, params):
+        self.calls.append((method, params))
+        if method == "eth_estimateGas":
+            return "0x10000"
+        if method == "eth_getTransactionCount":
+            return "0x1"
+        if method == "eth_gasPrice":
+            return hex(10 ** 9)
+        if method == "eth_sendRawTransaction":
+            return "0x" + "ab" * 32
+        if method == "eth_blockNumber":
+            return hex(self.block)
+        if method == "eth_getBlockByNumber":
+            if len(params) > 1 and params[1] is True and self.full_block:
+                return self.full_block
+            return {"number": hex(self.block),
+                    "timestamp": hex(self.block_ts)}
+        if method == "eth_getTransactionReceipt":
+            return {"status": "0x1", "blockNumber": hex(self.block)}
+        if method == "eth_getLogs":
+            topics = (params[0] or {}).get("topics") or []
+            if topics and topics[0] == GARDEN_REFUNDED_TOPIC:
+                return self.refund_logs
+            return self.logs
+        if method == "eth_call":
+            data = params[0].get("data", "")
+            if data.startswith("0x" + selector(ALLOWANCE).hex()):
+                return "0x" + encode(
+                    ["uint256"], [self.allowance]).hex()
+            if data.startswith("0x" + selector(GARDEN_ORDERS).hex()):
+                return "0x" + encode(
+                    ["address", "address", "uint256", "uint256",
+                     "uint256", "uint256"], self.order_tuple).hex()
+            raise AssertionError(data[:10])
+        raise AssertionError(method)
+
+
+def test_mainnet_uses_garden_adapter(tmp_path):
+    cfg = load_config("mainnet")
+    assert cfg.eth_adapter == "garden"
+    assert cfg.eth_tokens["USDC"].htlc.lower() == \
+        "0x5fa58e4e89c85b8d678ade970bd6afd4311af17e"
+    assert cfg.eth_tokens["USDT"].htlc.lower() == \
+        "0xcf5e5e28848cfe779f7fb711c57857cb3b144a19"
+    eth = build_eth_htlc(cfg, tmp_path)
+    assert isinstance(eth, GardenHTLC)
+    assert eth._htlc_for(cfg.eth_tokens["USDC"].address) == \
+        "0x5fA58e4E89c85B8d678Ade970bD6afD4311aF17E"
+    assert eth._htlc_for(cfg.eth_tokens["USDT"].address) == \
+        "0xCF5E5e28848cFe779f7Fb711C57857Cb3b144A19"
+
+
+def test_garden_lock_request_approves_and_registers(tmp_path):
+    rpc = FakeGardenRpc(tmp_path / "eth_orders.json")
+    secret = generate_secret()
+    h = eth_hashlock(secret).hex()
+    req = rpc.lock_request(h, GREDEEMER, 10_000_000, rpc.block_ts + 7200,
+                           token=GTOKEN, owner=GOWNER)
+    entry = rpc.orders[h]
+    assert entry["timelock_blocks"] == 600
+    assert entry["order_id"] == garden_order_id(
+        1, h, GOWNER, GREDEEMER, 600, 10_000_000, GHTLC)
+    assert req["to"].lower() == GHTLC.lower()
+    assert req["token"].lower() == GTOKEN.lower()
+    assert len(req["approvals"]) == 1
+    assert req["approvals"][0]["to"].lower() == GTOKEN.lower()
+    assert req["approvals"][0]["data"] == approve_data(
+        GHTLC, MAX_TOKEN_APPROVAL)
+    init = bytes.fromhex(req["data"].removeprefix("0x"))
+    assert init[:4] == selector(GARDEN_INITIATE)
+    redeemer, blocks, amount, secret_hash = decode(
+        ["address", "uint256", "uint256", "bytes32"], init[4:])
+    assert redeemer.lower() == GREDEEMER.lower()
+    assert blocks == 600
+    assert amount == 10_000_000
+    assert secret_hash == eth_hashlock(secret)
+    rpc.allowance = 5
+    req = rpc.lock_request("0x" + "cd" * 32, GREDEEMER, 10_000_000,
+                           rpc.block_ts + 7200, token=GTOKEN, owner=GOWNER)
+    assert len(req["approvals"]) == 2
+    assert req["approvals"][0]["data"] == approve_data(GHTLC, 0)
+    assert req["approvals"][1]["data"] == approve_data(
+        GHTLC, MAX_TOKEN_APPROVAL)
+    reloaded = GardenHTLC("http://fake", 1, {GTOKEN: GHTLC}, 1,
+                          registry_path=tmp_path / "eth_orders.json")
+    assert reloaded._entry(h)["order_id"] == entry["order_id"]
+
+
+def test_garden_get_swap_decodes_open_claimed_refunded():
+    rpc = FakeGardenRpc()
+    secret = generate_secret()
+    h = eth_hashlock(secret).hex()
+    rpc.lock_request(h, GREDEEMER, 10_000_000, rpc.block_ts + 7200,
+                     token=GTOKEN, owner=GOWNER)
+    rpc.order_tuple = (GOWNER, GREDEEMER, 200, 600, 10_000_000, 0)
+    swap = rpc.get_swap(h)
+    assert swap.status == "open"
+    assert swap.initiator.lower() == GOWNER.lower()
+    assert swap.recipient.lower() == GREDEEMER.lower()
+    assert swap.token.lower() == GTOKEN.lower()
+    assert swap.amount == 10_000_000
+    assert swap.timeout == rpc.block_ts + (800 - 100) * 12
+    rpc.order_tuple = (GOWNER, GREDEEMER, 200, 600, 10_000_000, 250)
+    rpc.logs = [{"data": "0x" + encode(["bytes"], [secret]).hex()}]
+    swap = rpc.get_swap(h)
+    assert swap.status == "claimed"
+    assert swap.preimage == "0x" + secret.hex()
+    # No Redeemed or Refunded log: fail closed with an unknown status.
+    rpc.logs = []
+    swap = rpc.get_swap(h)
+    assert swap.status == "unknown"
+    # A Refunded log makes the order refunded.
+    rpc.logs = []
+    rpc.refund_logs = [{"topics": []}]
+    swap = rpc.get_swap(h)
+    assert swap.status == "refunded"
+    assert rpc.get_swap("0x" + "cd" * 32).status == "none"
+
+
+def test_garden_find_lock_tx_looks_in_initiate_block():
+    rpc = FakeGardenRpc()
+    secret = generate_secret()
+    h = eth_hashlock(secret).hex()
+    rpc.lock_request(h, GREDEEMER, 10_000_000, rpc.block_ts + 7200,
+                     token=GTOKEN, owner=GOWNER)
+    rpc.order_tuple = (GOWNER, GREDEEMER, 200, 600, 10_000_000, 0)
+    rpc.full_block = {
+        "number": hex(200),
+        "transactions": [
+            {"to": GTOKEN, "from": GOWNER, "input": "0x",
+             "hash": "0x" + "01" * 32},
+            {"to": GHTLC, "from": GOWNER,
+             "input": "0x" + selector(GARDEN_INITIATE).hex() + "00" * 10,
+             "hash": "0x" + "02" * 32},
+        ],
+    }
+    assert rpc.find_lock_tx(h) == "0x" + "02" * 32
+    rpc.full_block = {"number": hex(200), "transactions": []}
+    assert rpc.find_lock_tx(h) is None
+    assert rpc.find_lock_tx("0x" + "ee" * 32) is None
+
+
+def test_garden_claim_and_refund_guards_and_calldata():
+    rpc = FakeGardenRpc()
+    key = Account.from_key(b"\x55" * 32)
+    secret = generate_secret()
+    h = eth_hashlock(secret).hex()
+    rpc.lock_request(h, GREDEEMER, 10_000_000, rpc.block_ts + 7200,
+                     token=GTOKEN, owner=key.address)
+    order_id = rpc.orders[h]["order_id"]
+    rpc.order_tuple = (key.address, GREDEEMER, 200, 600, 10_000_000, 0)
+    rpc.block = 700
+    rpc.claim(key, h, secret.hex())
+    est = [p[0] for m, p in rpc.calls if m == "eth_estimateGas"][-1]
+    assert est["to"].lower() == GHTLC.lower()
+    data = bytes.fromhex(est["data"].removeprefix("0x"))
+    assert data[:4] == selector(GARDEN_REDEEM)
+    oid, pre = decode(["bytes32", "bytes"], data[4:])
+    assert oid.hex() == order_id
+    assert pre == secret
+    rpc.block = 801
+    try:
+        rpc.claim(key, h, secret.hex())
+        raise AssertionError("claim after deadline must fail")
+    except RuntimeError as exc:
+        assert "timed out" in str(exc)
+    rpc.block = 800
+    try:
+        rpc.refund(key, h)
+        raise AssertionError("refund at deadline must fail")
+    except RuntimeError as exc:
+        assert "not reached" in str(exc)
+    rpc.block = 801
+    rpc.refund(key, h)
+    est = [p[0] for m, p in rpc.calls if m == "eth_estimateGas"][-1]
+    assert est["to"].lower() == GHTLC.lower()
+    data = bytes.fromhex(est["data"].removeprefix("0x"))
+    assert data[:4] == selector(GARDEN_REFUND)
+    assert decode(["bytes32"], data[4:])[0].hex() == order_id
+    req = rpc.refund_request(h, from_addr=key.address)
+    assert req["to"].lower() == GHTLC.lower()
+    assert req["gas_limit"] == str(0x10000 + SETTLEMENT_GAS_BUFFER)

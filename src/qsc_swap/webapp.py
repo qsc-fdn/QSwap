@@ -1,0 +1,2209 @@
+"""Web app for the QSC <-> ETH atomic swap.
+
+Serves a JSON API and a single-page UI. The app holds two local wallets
+(taker and maker) and drives the existing SwapEngine state machine.
+Set QSC_SWAP_PASSWORD to require a login before giving access to /api/*.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import nullcontext
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import threading
+import time
+import urllib.parse
+
+import requests
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
+from pathlib import Path
+
+from eth_account import Account
+from eth_utils import to_checksum_address
+from flask import Flask, jsonify, request, send_from_directory, session
+from qsc.crypto.address import (address_from_pk, address_from_string,
+                                address_to_string)
+from qsc.crypto.slhdsa import (scheme_from_public_key,
+                               verify as qsc_verify)
+
+from .config import NATIVE_TOKEN, load_config
+from .crypto import (
+    SHOR_PER_QSC, WEI_PER_ETH, qsc_hash_rule, qsc_to_shor)
+from .eth_side import build_eth_htlc
+from .qsc_side import QscChain, generate_qsc_key, load_qsc_key, save_qsc_key
+from .state import SwapStore
+from .swap import SwapEngine, SwapError
+
+log = logging.getLogger(__name__)
+WEB_DIR = Path(__file__).resolve().parents[2] / "web"
+ONE_SHOR = Decimal("0.000000001")
+ONE_WEI = Decimal("0.000000000000000001")
+# The minimum swap size in QSC. The maker cannot set a lower value.
+MIN_QSC = Decimal("1000")
+HEX = set("0123456789abcdefABCDEF")
+
+
+class ApiError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+COINBASE_DAPP_LINK = "https://go.cb-w.com/dapp?cb_url="
+METAMASK_DAPP_LINK = "https://metamask.app.link/dapp/"
+ANDROID_UA = (
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
+COINBASE_ANDROID_UA = ANDROID_UA
+
+
+def _fetch_coinbase_intent(target: str, user_agent: str = COINBASE_ANDROID_UA) -> str:
+    """Get the Android intent URI from go.cb-w.com for a dapp URL.
+
+    Coinbase Wallet needs the Branch link data in this intent URI. A raw
+    cbwallet://open link only opens the app home screen.
+    """
+    url = COINBASE_DAPP_LINK + urllib.parse.quote(target, safe="")
+    headers = {"User-Agent": user_agent, "Accept": "*/*"}
+    for _ in range(6):
+        resp = requests.get(url, headers=headers, allow_redirects=False,
+                            timeout=10)
+        if resp.status_code >= 400:
+            break
+        loc = resp.headers.get("Location")
+        if not loc:
+            break
+        if loc.startswith("intent://"):
+            return loc
+        url = urllib.parse.urljoin(url, loc)
+    raise ApiError("could not get the Coinbase Wallet link", 502)
+
+
+def _metamask_dapp_url(target: str) -> str:
+    """MetaMask's app link takes the host and path, not a full URL."""
+    parts = urllib.parse.urlsplit(target)
+    return METAMASK_DAPP_LINK + parts.netloc + parts.path
+
+
+def _fetch_metamask_intent(target: str, user_agent: str = ANDROID_UA) -> str:
+    """Build the Android intent URI for the MetaMask app.
+
+    The metamask.app.link Branch link only carries a click ID, so the app
+    cannot find the target page. The direct metamask://dapp/<host><path>
+    link carries the page URL itself.
+    """
+    parts = urllib.parse.urlsplit(target)
+    dapp = parts.netloc + parts.path
+    if parts.query:
+        dapp += "?" + parts.query
+    return ("intent://dapp/" + dapp + "#Intent;scheme=metamask;"
+            "package=io.metamask;end")
+
+
+def _missing_fallback_url(target: str, param: str) -> str:
+    base = str(target).split("#")[0]
+    base = re.sub(r"([?&])(?:cbmissing|mmmissing)=1", r"\1", base)
+    base = re.sub(r"[?&]+$", "", base)
+    return base + ("&" if "?" in base else "?") + param + "=1"
+
+
+def _coinbase_fallback_url(target: str) -> str:
+    return _missing_fallback_url(target, "cbmissing")
+
+
+def _rewrite_intent_fallback(intent: str, fallback: str) -> str:
+    value = urllib.parse.quote(fallback, safe="")
+    head, sep, tail = intent.partition("#Intent;")
+    if not sep:
+        return intent
+    tail, n = re.subn(r"S\.browser_fallback_url=[^;]*",
+                      "S.browser_fallback_url=" + value, tail, count=1)
+    if not n and tail.endswith(";end"):
+        tail = tail[:-4] + ";S.browser_fallback_url=" + value + ";end"
+    return head + sep + tail
+
+
+def _trim(d: Decimal) -> str:
+    s = format(d, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s or "0"
+
+
+def fmt_eth(wei) -> str:
+    return _trim((Decimal(int(wei)) / Decimal(WEI_PER_ETH)).quantize(
+        Decimal("0.00000001"), rounding=ROUND_DOWN))
+
+
+def fmt_eth_exact(wei) -> str:
+    return _trim(Decimal(int(wei)) / Decimal(WEI_PER_ETH))
+
+
+def fmt_qsc(shor) -> str:
+    return _trim((Decimal(int(shor)) / Decimal(SHOR_PER_QSC)).quantize(
+        ONE_SHOR, rounding=ROUND_DOWN))
+
+
+def fmt_qsc_exact(shor) -> str:
+    return _trim(Decimal(int(shor)) / Decimal(SHOR_PER_QSC))
+
+
+def fmt_eth_balance(wei) -> str:
+    return _trim((Decimal(int(wei)) / Decimal(WEI_PER_ETH)).quantize(
+        Decimal("0.000001"), rounding=ROUND_DOWN))
+
+
+def fmt_units(units, decimals: int) -> str:
+    return _trim(Decimal(int(units)) / (Decimal(10) ** int(decimals)))
+
+
+STATUS_LABEL = {"open": "Waiting for maker", "in_progress": "In progress",
+                "settling": "Settling", "complete": "Completed",
+                "refunded": "Refunded", "failed": "Failed"}
+
+
+class SwapApp:
+    def __init__(self, cfg, state_dir, taker_qsc, taker_eth, maker_qsc,
+                 maker_eth, qsc=None, eth=None, settings=None,
+                 devnet_dir=None):
+        self.cfg = cfg
+        self.state_dir = Path(state_dir)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.taker_qsc = taker_qsc
+        self.taker_eth = taker_eth
+        self.maker_qsc = maker_qsc
+        self.maker_eth = maker_eth
+        self.qsc = qsc or QscChain(
+            cfg.qsc_node, cfg.qsc_keccak512_height, cfg.qsc_confirmations,
+            nonce_path=self.state_dir / "qsc_nonces.json")
+        self.eth = eth or build_eth_htlc(cfg, self.state_dir)
+        self.taker = SwapEngine(self.qsc, self.eth,
+                                SwapStore(self.state_dir / "taker"), cfg,
+                                qsc_key=taker_qsc, eth_key=taker_eth)
+        self.maker = SwapEngine(self.qsc, self.eth,
+                                SwapStore(self.state_dir / "maker"), cfg,
+                                qsc_key=maker_qsc, eth_key=maker_eth)
+        self.lock = threading.RLock()
+        # Chain sends for one key are serialized by the adapters. The app
+        # uses one lock per swap, so a slow chain call for one swap does not
+        # block other swaps or API calls.
+        self._create_lock = threading.RLock()
+        self._swap_locks: dict = {}
+        self._swap_locks_guard = threading.Lock()
+        # Only a few browser tx receipts may be waited for at once. Gunicorn
+        # has a small thread pool, so unlimited waits are a denial of service.
+        self._chain_wait_slots = threading.BoundedSemaphore(2)
+        self.MAX_CHALLENGES = 1000
+        self.MAX_SESSIONS = 1000
+        self.SESSION_TTL = 12 * 3600
+        self.pending_qsc = {}
+        # Server-side login challenges and sessions keep the session cookie
+        # small (a post-quantum public key can be several kilobytes).
+        self.challenges = {}
+        self.sessions = {}
+        # A password login is an admin role only; it is not a maker or a taker.
+        self.auth_on = True
+        self.quotes = {}
+        self._quote = None
+        self.devnet_dir = Path(devnet_dir) if devnet_dir else None
+        self.settings_path = self.state_dir / "settings.json"
+        self.settings = self._load_settings(settings)
+
+    def _swap_lock(self, swap_id: str) -> threading.RLock:
+        with self._swap_locks_guard:
+            lock = self._swap_locks.get(swap_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._swap_locks[swap_id] = lock
+            return lock
+
+    def new_session(self, user: dict) -> str:
+        """Create a server-side session with a sliding idle time limit."""
+        now = time.time()
+        with self.lock:
+            for sid in [k for k, v in self.sessions.items()
+                        if now - float(v.get("at", 0)) > self.SESSION_TTL]:
+                self.sessions.pop(sid, None)
+            while len(self.sessions) >= self.MAX_SESSIONS:
+                oldest = min(self.sessions,
+                             key=lambda k: self.sessions[k].get("at", 0))
+                self.sessions.pop(oldest, None)
+            sid = secrets.token_urlsafe(24)
+            self.sessions[sid] = {**user, "at": now}
+            return sid
+
+    def get_session(self, sid: str | None):
+        """Return the user for a live session, or None when expired."""
+        if not sid:
+            return None
+        with self.lock:
+            s = self.sessions.get(sid)
+            if s is None:
+                return None
+            now = time.time()
+            if now - float(s.get("at", 0)) > self.SESSION_TTL:
+                self.sessions.pop(sid, None)
+                return None
+            s["at"] = now
+            return s
+
+    # ---- settings ----------------------------------------------------
+    NUMERIC_SETTINGS = ("usdc_buy_price", "usdc_sell_price",
+                        "usdt_buy_price", "usdt_sell_price",
+                        "min_qsc", "max_qsc")
+
+    def _load_settings(self, overrides):
+        base = {"usdc_buy_price": "0.105", "usdc_sell_price": "0.095",
+                "usdt_buy_price": "0.105", "usdt_sell_price": "0.095",
+                "min_qsc": "1000", "max_qsc": "100000",
+                "auto_accept": True}
+        if self.settings_path.exists():
+            try:
+                base.update(json.loads(self.settings_path.read_text()))
+            except Exception:
+                pass
+        if overrides:
+            base.update(overrides)
+        for key in self.NUMERIC_SETTINGS:
+            try:
+                base[key] = _trim(Decimal(str(base[key]).strip()))
+            except Exception:
+                base[key] = _trim(Decimal(str({
+                    "usdc_buy_price": "0.105", "usdc_sell_price": "0.095",
+                    "usdt_buy_price": "0.105", "usdt_sell_price": "0.095",
+                    "min_qsc": "1000", "max_qsc": "100000"}[key])))
+        if Decimal(base["min_qsc"]) < MIN_QSC:
+            base["min_qsc"] = _trim(MIN_QSC)
+        return base
+
+    def _save_settings(self) -> None:
+        tmp = self.settings_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.settings, indent=2))
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, self.settings_path)
+
+    def _quote_terms(self) -> dict:
+        s = self.settings
+        assets = {}
+        for symbol in self.cfg.eth_tokens:
+            buy, sell = self._asset_prices(symbol)
+            assets[symbol] = {"buy_price": _trim(buy),
+                              "sell_price": _trim(sell)}
+        return {"pair": "QSC/USDC/USDT",
+                "min_qsc": _trim(Decimal(str(s["min_qsc"]))),
+                "max_qsc": _trim(Decimal(str(s["max_qsc"]))),
+                "assets": assets,
+                "maker_qsc": self.maker_qsc.qaddress,
+                "maker_eth": self.maker_eth.address}
+
+    def quote(self):
+        """Quote built from the per-asset prices and bound to an id."""
+        with self.lock:
+            now = int(time.time())
+            terms = self._quote_terms()
+            q = self._quote
+            if q is None or now >= int(q["expires_at"]) or q["terms"] != terms:
+                qid = secrets.token_hex(12)
+                q = {"id": qid, "expires_at": now + 300, "terms": terms}
+                self._quote = q
+                self.quotes[qid] = {"expires_at": q["expires_at"],
+                                    "terms": terms}
+                for old in [k for k, v in self.quotes.items()
+                            if now >= int(v["expires_at"])]:
+                    self.quotes.pop(old, None)
+            return {"id": q["id"], "expires_at": q["expires_at"],
+                    **q["terms"]}
+
+    def update_settings(self, body: dict) -> dict:
+        with self.lock:
+            s = dict(self.settings)
+            for key in self.NUMERIC_SETTINGS:
+                if key in body and body[key] is not None:
+                    try:
+                        value = Decimal(str(body[key]).strip())
+                    except (InvalidOperation, ValueError):
+                        raise ApiError(f"{key} must be a number")
+                    if not value.is_finite() or not value > 0:
+                        raise ApiError(f"{key} must be greater than zero")
+                    s[key] = _trim(value)
+            if "auto_accept" in body:
+                s["auto_accept"] = bool(body["auto_accept"])
+            if Decimal(s["min_qsc"]) < MIN_QSC:
+                raise ApiError(f"min QSC must be at least {_trim(MIN_QSC)}")
+            if Decimal(s["min_qsc"]) > Decimal(s["max_qsc"]):
+                raise ApiError("min QSC must not be larger than max QSC")
+            for sym in ("usdc", "usdt"):
+                if Decimal(s[f"{sym}_buy_price"]) <= Decimal(s[f"{sym}_sell_price"]):
+                    raise ApiError(f"{sym.upper()} buy price must be larger "
+                                   "than the sell price; the difference "
+                                   "is the fee")
+            self.settings = s
+            self._quote = None
+            self._save_settings()
+            return s
+
+    # ---- helpers -----------------------------------------------------
+    def _qsc_height(self):
+        try:
+            return int(self.qsc.height())
+        except Exception:
+            return None
+
+    def _eth_swap(self, hashlock_hex):
+        try:
+            return self.eth.get_swap(hashlock_hex)
+        except Exception:
+            return None
+
+    def _load(self, store: SwapStore, swap_id: str):
+        if not swap_id or any(c not in HEX for c in swap_id):
+            return None
+        try:
+            return store.load(swap_id)
+        except Exception:
+            return None
+
+    def _taker_has_lock(self, t) -> bool:
+        return bool(t.eth_lock_tx) if t.direction == "eth_to_qsc" \
+            else bool(t.qsc_lock_tx)
+
+    def _browser_taker(self, t) -> bool:
+        return t.taker_eth.lower() != self.taker_eth.address.lower()
+
+    def _browser_qsc(self, t) -> bool:
+        return t.taker_qsc.lower() != self.taker_qsc.address.hex().lower()
+
+    def _owns(self, t, user) -> bool:
+        """A QSC wallet owns its swaps; login-off local mode owns all."""
+        if user is None:
+            return not self.auth_on
+        return t.taker_qsc.lower() == user["qsc"].lower()
+
+    def is_maker(self, user) -> bool:
+        """Only the maker QSC address (or login-off local mode) is the maker."""
+        if user is None:
+            return not self.auth_on
+        return (str(user.get("qsc", "")).lower()
+                == self.maker_qsc.address.hex().lower())
+
+    def _rec_asset(self, rec):
+        symbol = getattr(rec, "eth_asset", "ETH") or "ETH"
+        decimals = int(getattr(rec, "eth_decimals", 18) or 18)
+        label = symbol
+        if symbol != "ETH":
+            tok = self.cfg.token_by_symbol(symbol)
+            if tok is not None:
+                label = tok.display()
+        return symbol, label, decimals
+
+    def _asset_prices(self, symbol: str) -> tuple:
+        key = symbol.lower()
+        buy = Decimal(str(self.settings.get(f"{key}_buy_price", "0.105")))
+        sell = Decimal(str(self.settings.get(f"{key}_sell_price", "0.095")))
+        return buy, sell
+
+    def _maker_pool_ok(self, symbol: str) -> bool:
+        """The maker needs at least 1000 tokens to lock for QSC -> token swaps."""
+        tok = self.cfg.token_by_symbol(symbol)
+        if tok is None:
+            return False
+        try:
+            raw = int(self.eth.token_balance(tok.address,
+                                             self.maker_eth.address))
+        except Exception:
+            return False
+        return raw >= 1000 * (10 ** tok.decimals)
+
+    # ---- fee and balance checks --------------------------------------
+    def _qsc_fee_bound(self) -> int:
+        """Upper bound for one QSC tx fee (0 on a zero-fee devnet)."""
+        estimator = getattr(self.qsc, "claim_fee_estimate", None)
+        if estimator is None:
+            return 0
+        try:
+            return max(0, int(estimator()))
+        except Exception:
+            return 0
+
+    def _eth_lock_fee(self, token, owner, amount_units) -> int:
+        """Upper bound in wei for one lock tx and any approvals."""
+        fn = getattr(self.eth, "lock_fee_upper_bound", None)
+        if fn is None:
+            return 0
+        try:
+            return int(fn(token, owner, amount_units))
+        except Exception:
+            return 0
+
+    def _eth_settle_fee(self) -> int:
+        """Upper bound in wei for one claim or refund tx."""
+        fn = getattr(self.eth, "settlement_fee_upper_bound", None)
+        if fn is None:
+            return 0
+        try:
+            return int(fn())
+        except Exception:
+            return 0
+
+    def _check_payer_eth_fee(self, need_wei: int, payer: str) -> None:
+        try:
+            bal = int(self.eth.balance(payer))
+        except Exception:
+            bal = 0
+        if bal < int(need_wei):
+            raise ApiError(
+                "your ETH balance is too low for the network fee "
+                f"(need {fmt_eth_balance(need_wei)} ETH)")
+
+    def _check_maker_can_settle(self, direction: str, token: str,
+                                asset_label: str, eth_wei: int,
+                                qsc_shor: int) -> None:
+        """Refuse a swap when the maker cannot pay all its fees.
+
+        The maker locks funds first and claims later. If the maker has no
+        ETH for the claim gas (direction A) or no QSC for the claim fee
+        (direction B), the maker loses the locked funds. Check both chains
+        before the taker locks anything.
+        """
+        fee_qsc = self._qsc_fee_bound()
+        if direction == "eth_to_qsc":
+            # lock + gas top-up + refund: at most three QSC txs
+            topup = min(max(0, int(self.cfg.gas_topup_shor)), fee_qsc)
+            need_qsc = int(qsc_shor) + topup + 3 * fee_qsc
+            need_eth = self._eth_settle_fee()
+        else:
+            # The maker claims QSC at the end: one QSC tx fee. The maker
+            # also needs ETH for the lock and for a possible refund.
+            need_qsc = fee_qsc
+            need_eth = (self._eth_lock_fee(token, self.maker_eth.address,
+                                           eth_wei)
+                        + self._eth_settle_fee())
+        try:
+            qsc_bal = int(self.qsc.balance(self.maker_qsc.address))
+        except Exception:
+            qsc_bal = 0
+        if qsc_bal < need_qsc:
+            raise ApiError("the maker QSC balance is too low for this swap")
+        try:
+            eth_bal = int(self.eth.balance(self.maker_eth.address))
+        except Exception:
+            eth_bal = 0
+        if eth_bal < need_eth:
+            raise ApiError(
+                "the maker ETH balance is too low for the network fee "
+                f"(need {fmt_eth_balance(need_eth)} ETH)")
+        if direction == "qsc_to_eth":
+            try:
+                tok_bal = int(self.eth.token_balance(
+                    token, self.maker_eth.address))
+            except Exception:
+                tok_bal = 0
+            if tok_bal < int(eth_wei):
+                raise ApiError(f"the maker {asset_label} balance is too low "
+                               "for this swap")
+
+    def _eth_assets(self) -> list:
+        out = []
+        for symbol, tok in self.cfg.eth_tokens.items():
+            buy, sell = self._asset_prices(symbol)
+            out.append({"symbol": symbol, "label": tok.display(),
+                        "address": tok.address, "decimals": tok.decimals,
+                        "min_amount": _trim(
+                            Decimal(tok.min_units) /
+                            (Decimal(10) ** tok.decimals)),
+                        "buy_price": _trim(buy), "sell_price": _trim(sell),
+                        "sell_enabled": self._maker_pool_ok(symbol),
+                        "native": False})
+        return out
+
+    # ---- read models -------------------------------------------------
+    def status(self, user=None) -> dict:
+        # Read-only: RPC calls run without the global lock.
+        with nullcontext():
+            out = {
+                "network": self.cfg.name,
+                "devnet": self.devnet_dir is not None,
+                "settings": dict(self.settings),
+                "quote": self.quote(),
+                "eth_assets": self._eth_assets(),
+                "t1_seconds": self.cfg.t1_seconds,
+                "t2_seconds": self.cfg.t2_seconds,
+                "min_eth": fmt_eth_exact(self.cfg.min_eth_wei),
+                "min_qsc": fmt_qsc_exact(self.cfg.min_qsc_shor),
+                "qsc": {"node": self.cfg.qsc_node},
+                "eth": {"rpc": self.cfg.eth_rpc, "htlc": self.cfg.eth_htlc,
+                        "chain_id": self.cfg.eth_chain_id},
+                "wallets": {},
+                "errors": [],
+            }
+            height = self._qsc_height()
+            if height is not None:
+                out["qsc"]["height"] = height
+                out["qsc"]["hash_rule"] = qsc_hash_rule(
+                    height, self.cfg.qsc_keccak512_height)
+            else:
+                out["errors"].append("QSC node is not reachable")
+            try:
+                out["qsc"]["base_fee"] = self.qsc.base_fee()
+            except Exception:
+                pass
+            try:
+                out["eth"]["block"] = self.eth.block_number()
+            except Exception as exc:
+                out["errors"].append(f"ETH RPC: {exc}")
+            maker_user = self.is_maker(user)
+            for role, qk, ek in (("taker", self.taker_qsc, self.taker_eth),
+                                 ("maker", self.maker_qsc, self.maker_eth)):
+                if role == "maker" and not maker_user:
+                    # Other users do not see the maker wallet details.
+                    continue
+                w = {"qsc": qk.qaddress, "qsc_hex": qk.address.hex(),
+                     "eth": ek.address}
+                try:
+                    w["qsc_balance"] = fmt_qsc_exact(
+                        self.qsc.balance(qk.address))
+                except Exception:
+                    pass
+                try:
+                    w["eth_balance"] = fmt_eth_balance(
+                        self.eth.balance(ek.address))
+                except Exception:
+                    pass
+                tokens = {}
+                for symbol, tok in self.cfg.eth_tokens.items():
+                    try:
+                        raw = self.eth.token_balance(tok.address, ek.address)
+                        tokens[symbol] = fmt_units(raw, tok.decimals)
+                    except Exception:
+                        pass
+                w["tokens"] = tokens
+                out["wallets"][role] = w
+            if user:
+                w = dict(out["wallets"]["taker"])
+                w["qsc"] = user["qaddress"]
+                w["qsc_hex"] = user["qsc"]
+                try:
+                    w["qsc_balance"] = fmt_qsc_exact(
+                        self.qsc.balance(bytes.fromhex(user["qsc"])))
+                except Exception:
+                    pass
+                out["wallets"]["taker"] = w
+                out["user"] = {"qsc": user["qaddress"],
+                                "qsc_hex": user["qsc"],
+                                "scheme": user["scheme"]}
+            out["is_maker"] = maker_user
+            return out
+
+    def list_views(self, user=None) -> list:
+        # Read-only: no global lock, so a slow RPC cannot block writes.
+        now = time.time()
+        maker = self.is_maker(user)
+        height = self._qsc_height()
+        tmap = {r.id: r for r in self.taker.store.list()}
+        mmap = {r.id: r for r in self.maker.store.list()}
+        views = []
+        for i in set(tmap) | set(mmap):
+            t = tmap.get(i)
+            if not maker and (t is None or not self._owns(t, user)):
+                continue
+            v = self._view(t, mmap.get(i), now, height)
+            v["mine"] = bool(t is not None and self._owns(t, user))
+            views.append(v)
+        views.sort(key=lambda v: -v["created_at"])
+        return views
+
+    def get_view(self, swap_id: str, user=None) -> dict:
+        t = self._load(self.taker.store, swap_id)
+        m = self._load(self.maker.store, swap_id)
+        if t is None and m is None:
+            raise ApiError("swap not found", 404)
+        if not self.is_maker(user) and (t is None or not self._owns(t, user)):
+            # Do not disclose that another user's swap exists.
+            raise ApiError("swap not found", 404)
+        v = self._view(t, m, time.time(), self._qsc_height())
+        v["mine"] = bool(t is not None and self._owns(t, user))
+        return v
+
+    def _tx_dict(self, t, m) -> dict:
+        a_dir = (t or m).direction == "eth_to_qsc"
+        return {
+            "eth_lock": (t.eth_lock_tx if a_dir else (m.eth_lock_tx if m else None))
+                        if t else (m.eth_lock_tx if m else None),
+            "qsc_lock": (t.qsc_lock_tx if t else None) or
+                        (m.qsc_lock_tx if m else None),
+            "qsc_claim": (t.qsc_claim_tx if a_dir and t else
+                          (m.qsc_claim_tx if m else None)),
+            "eth_claim": (m.eth_claim_tx if a_dir and m else
+                          (t.eth_claim_tx if t else None)),
+            "qsc_refund": (t.qsc_refund_tx if not a_dir and t else
+                           (m.qsc_refund_tx if m else None)),
+            "eth_refund": (t.eth_refund_tx if a_dir and t else
+                           (m.eth_refund_tx if m else None)),
+            "gas_topup": m.gas_topup_tx if m else None,
+        }
+
+    def _view(self, t, m, now, qsc_height) -> dict:
+        rec = t or m
+        a_dir = rec.direction == "eth_to_qsc"
+        asset_sym, asset_label, asset_dec = self._rec_asset(rec)
+        status_t = t.status if t else None
+        status_m = m.status if m else None
+        refunded = status_t == "refunded" or status_m == "refunded"
+        failed = status_t == "failed" or status_m == "failed"
+        complete = status_t == "complete" and status_m == "complete"
+        if failed:
+            status = "failed"
+        elif refunded:
+            status = "refunded"
+        elif complete:
+            status = "complete"
+        elif status_t == "complete":
+            status = "settling"
+        elif m is not None:
+            status = "in_progress"
+        else:
+            status = "open"
+        height = int(qsc_height) if qsc_height is not None else None
+        tx = self._tx_dict(t, m)
+        eth_amt = (fmt_eth(rec.amount_eth_wei) if asset_dec == 18
+                   else fmt_units(rec.amount_eth_wei, asset_dec))
+        qsc_amt = fmt_qsc(rec.amount_qsc_shor)
+        try:
+            eth_human = (Decimal(int(rec.amount_eth_wei)) /
+                         (Decimal(10) ** asset_dec))
+            qsc_human = Decimal(int(rec.amount_qsc_shor)) / SHOR_PER_QSC
+            rate = round(float(eth_human / qsc_human), 6)
+        except Exception:
+            rate = None
+        if a_dir:
+            d1 = bool(t and t.eth_lock_tx)
+            d2 = bool(m and m.qsc_lock_tx)
+            d3 = bool(t and t.qsc_claim_tx)
+            d4 = bool(m and status_m == "complete")
+            defs = [
+                ("lock_eth", f"Lock {asset_label}", "taker", tx["eth_lock"], "eth",
+                 f"{eth_amt} {asset_label} locked in the HTLC contract"),
+                ("lock_qsc", "Maker locks QSC", "maker", tx["qsc_lock"],
+                 "qsc", f"{qsc_amt} QSC locked for you" +
+                 (", plus a small gas top-up" if tx["gas_topup"] else "")),
+                ("claim_qsc", "Claim QSC", "taker", tx["qsc_claim"], "qsc",
+                 "Your claim reveals the secret on QSC"),
+                ("claim_eth", f"Maker claims {asset_label}", "maker", tx["eth_claim"],
+                 "eth", f"The maker uses the revealed secret to claim {asset_label}"),
+            ]
+        else:
+            d1 = bool(t and t.qsc_lock_tx)
+            d2 = bool(m and m.eth_lock_tx)
+            d3 = bool(t and t.eth_claim_tx)
+            d4 = bool(m and status_m == "complete")
+            defs = [
+                ("lock_qsc", "Lock QSC", "taker", tx["qsc_lock"], "qsc",
+                 f"{qsc_amt} QSC locked for the maker"),
+                ("lock_eth", f"Maker locks {asset_label}", "maker", tx["eth_lock"],
+                 "eth", f"{eth_amt} {asset_label} locked for you in the HTLC contract"),
+                ("claim_eth", f"Claim {asset_label}", "taker", tx["eth_claim"], "eth",
+                 "Your claim reveals the secret on Ethereum"),
+                ("claim_qsc", "Maker claims QSC", "maker", tx["qsc_claim"],
+                 "qsc", "The maker uses the revealed secret to claim QSC"),
+            ]
+        done = [d1, d2, d3, d4]
+        if refunded or failed:
+            states = ["done" if d else "skipped" for d in done]
+        elif complete:
+            states = ["done"] * 4
+        else:
+            states = []
+            for i, d in enumerate(done):
+                if d:
+                    states.append("done")
+                elif i == 0 or done[i - 1]:
+                    states.append("active")
+                else:
+                    states.append("pending")
+        steps = [{"key": k, "title": title, "side": side, "detail": detail,
+                  "tx": tx_hash, "chain": chain, "state": states[i]}
+                 for i, (k, title, side, tx_hash, chain, detail)
+                 in enumerate(defs)]
+        if refunded:
+            if a_dir and status_t == "refunded":
+                steps.append({"key": "refund_t", "title": f"Refund {asset_label}",
+                              "side": "taker", "chain": "eth",
+                              "detail": f"{eth_amt} {asset_label} returned to you",
+                              "tx": tx["eth_refund"], "state": "done"})
+            if a_dir and status_m == "refunded":
+                steps.append({"key": "refund_m", "title": "Maker refunds QSC",
+                              "side": "maker", "chain": "qsc",
+                              "detail": "QSC returned to the maker",
+                              "tx": tx["qsc_refund"], "state": "done"})
+            if not a_dir and status_t == "refunded":
+                steps.append({"key": "refund_t", "title": "Refund QSC",
+                              "side": "taker", "chain": "qsc",
+                              "detail": f"{qsc_amt} QSC returned to you",
+                              "tx": tx["qsc_refund"], "state": "done"})
+            if not a_dir and status_m == "refunded":
+                steps.append({"key": "refund_m",
+                              "title": f"Maker refunds {asset_label}",
+                              "side": "maker", "chain": "eth",
+                              "detail": f"{asset_label} returned to the maker",
+                              "tx": tx["eth_refund"], "state": "done"})
+        swap = self._eth_swap(rec.hash_eth_hex) if t is not None else None
+        if swap is not None and swap.status == "none":
+            swap = None
+        actions = self._actions(t, m, status_t, status_m, a_dir, now,
+                                height, swap)
+        eth_deadline = int(swap.timeout) if swap is not None \
+            else rec.eth_timeout
+        events = []
+        for side, r in (("taker", t), ("maker", m)):
+            if r is None:
+                continue
+            for e in r.events:
+                events.append({"at": e["at"], "text": e["text"],
+                               "side": side})
+        events.sort(key=lambda e: e["at"])
+        return {
+            "id": rec.id, "direction": rec.direction, "status": status,
+            "status_label": STATUS_LABEL.get(status, status),
+            "created_at": rec.created_at,
+            "amount_eth": eth_amt, "amount_qsc": qsc_amt,
+            "amount_eth_wei": str(rec.amount_eth_wei),
+            "amount_qsc_shor": str(rec.amount_qsc_shor), "rate": rate,
+            "eth_asset": asset_sym, "eth_asset_label": asset_label,
+            "eth_token": getattr(rec, "eth_token", NATIVE_TOKEN),
+            "eth_decimals": asset_dec,
+            "taker_eth": rec.taker_eth, "maker_eth": rec.maker_eth,
+            "taker_qsc": rec.taker_qsc, "maker_qsc": rec.maker_qsc,
+            "qsc_unlock_height": int(rec.qsc_unlock_height),
+            "qsc_refund_height": int(rec.qsc_refund_height),
+            "eth_timeout": int(eth_deadline), "qsc_height": height,
+            "steps": steps, "tx": tx, "events": events, "actions": actions,
+        }
+
+    def _actions(self, t, m, status_t, status_m, a_dir, now, height, swap):
+        actions = {}
+        asset_label = self._rec_asset(t or m)[1]
+        if t is None:
+            accept = {"available": False, "reason": "No taker order"}
+        elif m is not None:
+            accept = {"available": False, "reason": "Order already accepted"}
+        elif status_t == "failed":
+            accept = {"available": False, "reason": "Swap failed"}
+        elif status_t in ("complete", "refunded"):
+            accept = {"available": False, "reason": "Swap is finished"}
+        elif not self._taker_has_lock(t):
+            accept = {"available": False,
+                      "reason": "Waiting for the taker to lock funds"}
+        else:
+            accept = {"available": True, "reason": ""}
+        actions["accept"] = accept
+        if t is None:
+            claim = {"available": False, "reason": "No taker record"}
+        elif status_t == "failed":
+            claim = {"available": False, "reason": "Swap failed"}
+        elif status_t in ("complete", "refunded"):
+            claim = {"available": False,
+                     "reason": "Already complete" if status_t == "complete"
+                     else "Swap was refunded"}
+        elif a_dir:
+            if t.qsc_claim_tx:
+                claim = {"available": False,
+                         "reason": "QSC is already claimed"}
+            elif not (m and m.qsc_lock_tx):
+                claim = {"available": False,
+                         "reason": "Waiting for the maker to lock QSC"}
+            elif height is not None and height < t.qsc_unlock_height:
+                claim = {"available": False,
+                         "reason": f"QSC claim opens at block "
+                                   f"{t.qsc_unlock_height} (now {height})"}
+            elif height is not None and height >= t.qsc_refund_height:
+                claim = {"available": False,
+                         "reason": "QSC claim window has closed"}
+            elif swap is not None and swap.status != "open":
+                claim = {"available": False,
+                         "reason": f"{asset_label} lock is {swap.status}"}
+            else:
+                claim = {"available": True, "reason": ""}
+        else:
+            if not (m and m.eth_lock_tx):
+                claim = {"available": False,
+                         "reason": f"Waiting for the maker to lock {asset_label}"}
+            elif swap is None:
+                claim = {"available": True, "reason": ""}
+            elif swap.status == "claimed":
+                claim = {"available": False, "reason": "Already claimed"}
+            elif swap.status != "open":
+                claim = {"available": False,
+                         "reason": f"{asset_label} swap is {swap.status}"}
+            elif now >= int(swap.timeout):
+                claim = {"available": False,
+                         "reason": f"{asset_label} lock has timed out"}
+            else:
+                claim = {"available": True, "reason": ""}
+        actions["claim"] = claim
+        if t is None:
+            refund = {"available": False, "reason": "No taker record"}
+        elif status_t == "failed":
+            # A failed record can still have a real ETH lock (for example
+            # when recording it timed out). Let the taker get the funds back.
+            if a_dir and swap is not None and swap.status == "open":
+                deadline = int(swap.timeout)
+                if now < deadline:
+                    refund = {"available": False,
+                              "reason": f"{asset_label} refund opens in "
+                                        f"{int(deadline - now)}s"}
+                else:
+                    refund = {"available": True, "reason": ""}
+            else:
+                refund = {"available": False, "reason": "Swap failed"}
+        elif status_t in ("complete", "refunded"):
+            refund = {"available": False,
+                      "reason": "Already complete" if status_t == "complete"
+                      else "Swap was refunded"}
+        elif a_dir:
+            deadline = int(swap.timeout) if swap is not None \
+                else int(t.eth_timeout)
+            if swap is not None and swap.status == "claimed":
+                refund = {"available": False,
+                          "reason": f"{asset_label} already claimed by the maker"}
+            elif swap is not None and swap.status == "refunded":
+                refund = {"available": False,
+                          "reason": f"{asset_label} already refunded"}
+            elif now < deadline:
+                refund = {"available": False,
+                          "reason": f"{asset_label} refund opens in {int(deadline - now)}s"}
+            else:
+                refund = {"available": True, "reason": ""}
+        elif height is None:
+            refund = {"available": False, "reason": "QSC height unavailable"}
+        elif height >= t.qsc_refund_height:
+            refund = {"available": True, "reason": ""}
+        else:
+            refund = {"available": False,
+                      "reason": f"QSC refund opens at block "
+                                f"{t.qsc_refund_height} (now {height})"}
+        actions["refund"] = refund
+        if m is None:
+            settle = {"available": False, "reason": "No maker position"}
+        elif status_m in ("complete", "refunded"):
+            settle = {"available": False, "reason": "Already settled"}
+        else:
+            settle = {"available": True, "reason": ""}
+        actions["settle"] = settle
+        return actions
+
+    # ---- actions -----------------------------------------------------
+    def _accept_locked(self, t):
+        symbol, label, _dec = self._rec_asset(t)
+        # Re-check the maker fees at accept time: balances can change after
+        # the order was created, and the worker auto-accepts without a user.
+        self._check_maker_can_settle(
+            t.direction, getattr(t, "eth_token", NATIVE_TOKEN), label,
+            t.amount_eth_wei, t.amount_qsc_shor)
+        buy, sell = self._asset_prices(symbol)
+        if t.direction == "eth_to_qsc":
+            m = self.maker.maker_lock_qsc(
+                hash_eth_hex=t.hash_eth_hex, hash_qsc_hex=t.hash_qsc_hex,
+                taker_eth=t.taker_eth, taker_qsc=t.taker_qsc,
+                amount_eth_wei=t.amount_eth_wei,
+                amount_qsc_shor=t.amount_qsc_shor,
+                unlock_height=t.qsc_unlock_height,
+                refund_height=t.qsc_refund_height,
+                trusted_hash_link=True, expected_rate=buy,
+                eth_lock_tx=t.eth_lock_tx)
+            if (int(m.qsc_unlock_height) != int(t.qsc_unlock_height)
+                    or int(m.qsc_refund_height) != int(t.qsc_refund_height)):
+                # The maker moved the QSC window forward (the order waited
+                # past its planned heights). Keep the taker record in sync
+                # so claim and refund checks use the real lock heights.
+                t.qsc_unlock_height = int(m.qsc_unlock_height)
+                t.qsc_refund_height = int(m.qsc_refund_height)
+                t.note("QSC lock window moved forward")
+                self.taker.store.save(t)
+            return m
+        return self.maker.maker_lock_eth(
+            t.hash_eth_hex, t.hash_qsc_hex, t.taker_eth, t.taker_qsc,
+            t.amount_eth_wei, t.amount_qsc_shor, t.qsc_lock_tx,
+            t.qsc_lock_record_b64,
+            eth_token=getattr(t, "eth_token", NATIVE_TOKEN),
+            trusted_hash_link=True, expected_rate=sell)
+
+    def create_swap(self, body: dict, user=None) -> dict:
+        direction = body.get("direction")
+        if direction not in ("eth_to_qsc", "qsc_to_eth"):
+            raise ApiError("unknown swap direction")
+        taker_eth = body.get("taker_eth")
+        if taker_eth is not None:
+            taker_eth = str(taker_eth).strip()
+            if (len(taker_eth) != 42 or not taker_eth.startswith("0x")
+                    or any(c not in HEX for c in taker_eth[2:])):
+                raise ApiError("invalid taker_eth address")
+            taker_eth = to_checksum_address(taker_eth)
+        try:
+            amount = Decimal(str(body.get("amount", "")).strip())
+        except (InvalidOperation, ValueError):
+            raise ApiError("enter a valid amount")
+        if not amount.is_finite() or amount <= 0:
+            raise ApiError("amount must be greater than zero")
+        s = self.settings
+        qid = body.get("quote_id")
+        if qid:
+            q = self.quotes.get(str(qid))
+            now = int(time.time())
+            if (q is None or now >= int(q["expires_at"])
+                    or q["terms"] != self._quote_terms()):
+                raise ApiError("quote expired or price changed; refresh "
+                               "the page and try again", 409)
+        asset = str(body.get("eth_asset") or "").strip().upper()
+        if not asset:
+            asset = next(iter(self.cfg.eth_tokens), "")
+        if asset == "ETH":
+            raise ApiError("ETH swaps are not supported; use USDC or USDT")
+        tok = self.cfg.token_by_symbol(asset)
+        if tok is None:
+            raise ApiError(f"{asset or 'That asset'} is not available on this network")
+        token = tok.address
+        asset_label = tok.display()
+        decimals = tok.decimals
+        min_units = tok.min_units
+        if direction == "qsc_to_eth" and not self._maker_pool_ok(asset):
+            raise ApiError(f"QSC → {asset_label} is disabled: the maker "
+                           f"{asset_label} pool is below 1000 {asset_label}")
+        buy_price, sell_price = (
+            Decimal(str(x)) for x in self._asset_prices(asset))
+        min_qsc = Decimal(str(s["min_qsc"]))
+        max_qsc = Decimal(str(s["max_qsc"]))
+        unit = Decimal(10) ** (-decimals)
+        if direction == "eth_to_qsc":
+            # The user pays stablecoin and buys QSC at the buy price.
+            eth_amt = amount.quantize(unit, rounding=ROUND_DOWN)
+            qsc_amt = (eth_amt / buy_price).quantize(
+                ONE_SHOR, rounding=ROUND_DOWN)
+        else:
+            # The user sells QSC and receives stablecoin at the sell price.
+            qsc_amt = amount.quantize(ONE_SHOR, rounding=ROUND_DOWN)
+            eth_amt = (qsc_amt * sell_price).quantize(
+                unit, rounding=ROUND_DOWN)
+        if eth_amt <= 0 or qsc_amt <= 0:
+            raise ApiError("amount is too small")
+        if qsc_amt < min_qsc:
+            raise ApiError(f"minimum swap is {_trim(min_qsc)} QSC")
+        if qsc_amt > max_qsc:
+            raise ApiError(f"maximum swap is {_trim(max_qsc)} QSC")
+        eth_wei = int((eth_amt * (Decimal(10) ** decimals))
+                      .to_integral_value(rounding=ROUND_DOWN))
+        qsc_shor = qsc_to_shor(qsc_amt)
+        if eth_wei < min_units:
+            min_text = _trim(Decimal(min_units) /
+                             (Decimal(10) ** decimals))
+            raise ApiError(f"minimum {asset_label} amount is "
+                           f"{min_text} {asset_label}")
+        if qsc_shor < self.cfg.min_qsc_shor:
+            raise ApiError("minimum QSC amount is "
+                           f"{fmt_qsc_exact(self.cfg.min_qsc_shor)} QSC")
+        if direction == "eth_to_qsc":
+            payer = taker_eth or self.taker_eth.address
+            try:
+                payer_bal = int(self.eth.token_balance(token, payer))
+            except Exception:
+                payer_bal = None
+            if payer_bal is not None and payer_bal < eth_wei:
+                raise ApiError(f"your {asset_label} balance is too low "
+                               "for this swap")
+            # The taker needs ETH for the lock and for a possible refund.
+            self._check_payer_eth_fee(
+                self._eth_lock_fee(token, payer, eth_wei)
+                + self._eth_settle_fee(), payer)
+        else:
+            payer_qsc = user["qsc"] if user else self.taker_qsc.address.hex()
+            # The taker locks QSC and may refund it later: two QSC txs.
+            need_qsc = qsc_shor + 2 * self._qsc_fee_bound()
+            try:
+                payer_bal = self.qsc.balance(bytes.fromhex(payer_qsc))
+            except Exception:
+                payer_bal = None
+            if payer_bal is not None and payer_bal < need_qsc:
+                raise ApiError("your QSC balance is too low for this swap")
+            payer_eth = taker_eth or self.taker_eth.address
+            self._check_payer_eth_fee(self._eth_settle_fee(), payer_eth)
+        self._check_maker_can_settle(direction, token, asset_label, eth_wei,
+                                     qsc_shor)
+        # A browser taker can send only the two hashes of its secret, so the
+        # server never sees the secret before the claim.
+        sec_hashes = None
+        h_eth = str(body.get("hash_eth") or "").strip().lower().removeprefix("0x")
+        h_qsc = str(body.get("hash_qsc") or "").strip().lower().removeprefix("0x")
+        if h_eth or h_qsc:
+            # QSC uses SHA-256 (32 bytes) below its Keccak-512 fork height and
+            # Keccak-512 (64 bytes) at or above it; ETH always uses SHA-256.
+            if (len(h_eth) != 64
+                    or any(c not in HEX for c in h_eth + h_qsc)):
+                raise ApiError("invalid swap secret hash")
+            try:
+                qsc_rule = qsc_hash_rule(self.qsc.height(),
+                                         self.cfg.qsc_keccak512_height)
+            except Exception:
+                qsc_rule = "keccak512"
+            if len(h_qsc) != (128 if qsc_rule == "keccak512" else 64):
+                raise ApiError("invalid swap secret hash")
+            sec_hashes = (h_eth, h_qsc)
+        with self._create_lock:
+            tx_req = None
+            if user:
+                if direction == "eth_to_qsc":
+                    if not taker_eth:
+                        raise ApiError("connect a browser ETH wallet first")
+                    rec, req = self.taker.taker_prepare_eth_lock(
+                        eth_wei, qsc_shor, self.maker_eth.address,
+                        self.maker_qsc.address.hex(), taker_eth,
+                        taker_qsc=user["qsc"], eth_token=token,
+                        hashes=sec_hashes)
+                    tx_req = {"kind": "lock_eth", "chain": "eth", **req}
+                else:
+                    if not taker_eth:
+                        raise ApiError("connect a browser ETH wallet first")
+                    rec, req = self.taker.taker_prepare_qsc_lock(
+                        qsc_shor, eth_wei, self.maker_qsc.address.hex(),
+                        self.maker_eth.address, user["qsc"], taker_eth,
+                        user["pk"], user["scheme"], eth_token=token,
+                        hashes=sec_hashes)
+                    self._store_pending(rec.id, "lock_qsc", req)
+                    tx_req = {"kind": "lock_qsc", "chain": "qsc", **req}
+            elif direction == "eth_to_qsc":
+                if taker_eth:
+                    rec, req = self.taker.taker_prepare_eth_lock(
+                        eth_wei, qsc_shor, self.maker_eth.address,
+                        self.maker_qsc.address.hex(), taker_eth,
+                        eth_token=token, hashes=sec_hashes)
+                    tx_req = {"kind": "lock_eth", "chain": "eth", **req}
+                else:
+                    rec = self.taker.taker_lock_eth(
+                        eth_wei, qsc_shor, self.maker_eth.address,
+                        self.maker_qsc.address.hex(), eth_token=token)
+            else:
+                rec = self.taker.taker_lock_qsc(
+                    qsc_shor, eth_wei, self.maker_qsc.address.hex(),
+                    self.maker_eth.address, taker_eth=taker_eth,
+                    eth_token=token)
+            m = self._load(self.maker.store, rec.id)
+        view = self._view(rec, m, time.time(), self._qsc_height())
+        if tx_req is not None:
+            view["tx_request"] = tx_req
+        return view
+
+    def accept(self, swap_id: str) -> dict:
+        with self._swap_lock(swap_id):
+            t = self._load(self.taker.store, swap_id)
+            if t is None:
+                raise ApiError("taker order not found", 404)
+            m = self._load(self.maker.store, swap_id)
+            if m is not None:
+                raise ApiError("order already accepted")
+            if t.status in ("complete", "refunded", "failed"):
+                raise ApiError("swap is already finished")
+            if not self._taker_has_lock(t):
+                raise ApiError("waiting for the taker to lock funds")
+            m = self._accept_locked(t)
+            t = self._load(self.taker.store, swap_id)
+        return self._view(t, m, time.time(), self._qsc_height())
+
+    def claim(self, swap_id: str, user=None, body=None) -> dict:
+        secret = str((body or {}).get("secret") or "").strip()
+        with self._swap_lock(swap_id):
+            t = self._load(self.taker.store, swap_id)
+            if t is None:
+                raise ApiError("swap not found", 404)
+            if not self._owns(t, user):
+                raise ApiError("this swap belongs to another wallet", 403)
+            asset_label = self._rec_asset(t)[1]
+            m = self._load(self.maker.store, swap_id)
+            tx_req = None
+            if t.status in ("complete", "refunded", "failed"):
+                raise ApiError("swap is already finished")
+            if t.direction == "eth_to_qsc":
+                if m is None or not m.qsc_lock_tx:
+                    raise ApiError("the maker has not locked QSC yet")
+                if t.qsc_claim_tx:
+                    raise ApiError("QSC is already claimed")
+                if self._browser_qsc(t):
+                    if user is None:
+                        raise ApiError("log in with the QSC wallet that owns "
+                                       "this swap", 403)
+                    req = self.taker.taker_prepare_qsc_claim(
+                        t, m.qsc_lock_tx, m.qsc_lock_record_b64,
+                        user["pk"], user["scheme"], secret_hex=secret)
+                    self._store_pending(swap_id, "claim_qsc", req)
+                    tx_req = {"kind": "claim_qsc", "chain": "qsc", **req}
+                else:
+                    self.taker.taker_claim_qsc(t, m.qsc_lock_tx,
+                                               m.qsc_lock_record_b64)
+            elif self._browser_taker(t):
+                if m is None or not m.eth_lock_tx:
+                    raise ApiError(
+                        f"the maker has not locked {asset_label} yet")
+                swap = self._eth_swap(t.hash_eth_hex)
+                if swap is None:
+                    raise ApiError(f"{asset_label} swap not found")
+                if swap.status == "claimed":
+                    raise ApiError(f"{asset_label} is already claimed")
+                if swap.status != "open":
+                    raise ApiError(f"{asset_label} swap is {swap.status}")
+                if time.time() >= int(swap.timeout):
+                    raise ApiError(f"{asset_label} lock has timed out")
+                req = self.taker.taker_prepare_eth_claim(t, secret_hex=secret)
+                tx_req = {"kind": "claim_eth", "chain": "eth", **req}
+            else:
+                self.taker.taker_claim_eth(t)
+            t = self._load(self.taker.store, swap_id)
+            m = self._load(self.maker.store, swap_id)
+        view = self._view(t, m, time.time(), self._qsc_height())
+        if tx_req is not None:
+            view["tx_request"] = tx_req
+        return view
+
+    def refund(self, swap_id: str, user=None) -> dict:
+        with self._swap_lock(swap_id):
+            t = self._load(self.taker.store, swap_id)
+            if t is None:
+                raise ApiError("swap not found", 404)
+            if not self._owns(t, user):
+                raise ApiError("this swap belongs to another wallet", 403)
+            asset_label = self._rec_asset(t)[1]
+            tx_req = None
+            if t.direction == "eth_to_qsc":
+                if self._browser_taker(t):
+                    swap = self._eth_swap(t.hash_eth_hex)
+                    if swap is None:
+                        raise ApiError(f"{asset_label} swap not found")
+                    if swap.status == "claimed":
+                        raise ApiError(
+                            f"{asset_label} already claimed by the maker")
+                    if swap.status == "refunded":
+                        raise ApiError(f"{asset_label} already refunded")
+                    if swap.status != "open":
+                        raise ApiError(f"{asset_label} swap is {swap.status}")
+                    if not self.taker._eth_refund_ready(swap):
+                        raise ApiError(
+                            f"{asset_label} refund timeout not reached")
+                    req = self.taker.taker_prepare_eth_refund(t)
+                    tx_req = {"kind": "refund_eth", "chain": "eth", **req}
+                else:
+                    self.taker.taker_refund_eth(t)
+            else:
+                if self._browser_qsc(t):
+                    if user is None:
+                        raise ApiError("log in with the QSC wallet that owns "
+                                       "this swap", 403)
+                    req = self.taker.taker_prepare_qsc_refund(
+                        t, user["pk"], user["scheme"])
+                    self._store_pending(swap_id, "refund_qsc", req)
+                    tx_req = {"kind": "refund_qsc", "chain": "qsc", **req}
+                else:
+                    self.taker.taker_refund_qsc(t)
+            t = self._load(self.taker.store, swap_id)
+            m = self._load(self.maker.store, swap_id)
+        view = self._view(t, m, time.time(), self._qsc_height())
+        if tx_req is not None:
+            view["tx_request"] = tx_req
+        return view
+
+    def _check_submitted_owner(self, swap_id: str, user) -> None:
+        with self._swap_lock(swap_id):
+            t = self._load(self.taker.store, swap_id)
+            if t is None:
+                raise ApiError("swap not found", 404)
+            if not self._owns(t, user):
+                raise ApiError("this swap belongs to another wallet", 403)
+
+    def _wait_for_eth_receipt(self, tx: str) -> None:
+        # Only a few waits may run at once, so a logged-in user cannot take
+        # all gunicorn threads with pending transaction hashes.
+        if not self._chain_wait_slots.acquire(blocking=False):
+            raise ApiError("too many transactions are waiting for "
+                           "confirmation; try again", 429)
+        try:
+            # Only wait for the tx to be mined here. Mainnet waits for many
+            # confirmations before settlement, and that takes longer than
+            # the browser waits for this reply.
+            self.eth.wait_receipt(tx, timeout=60.0, confirmations=1)
+        except TimeoutError:
+            raise ApiError("transaction is not confirmed yet; try again",
+                           409)
+        except Exception:
+            log.exception("ETH receipt wait failed")
+            raise ApiError("ETH transaction failed")
+        finally:
+            self._chain_wait_slots.release()
+
+    def _submit_signed_qsc(self, pending: dict, sig: str):
+        if not self._chain_wait_slots.acquire(blocking=False):
+            raise ApiError("too many transactions are waiting for "
+                           "confirmation; try again", 429)
+        try:
+            # A browser QSC tx only needs one confirmed block to be
+            # recorded. The maker waits for more confirmations itself. A
+            # full confirmation wait would hold the reply for minutes and
+            # make the page look stuck.
+            return self.qsc.submit_signed(pending["tx"], sig,
+                                          confirmations=1)
+        except Exception:
+            # Keep the pending request so a bad signature can be retried.
+            log.exception("QSC submit failed")
+            raise ApiError("QSC transaction failed")
+        finally:
+            self._chain_wait_slots.release()
+
+    def submitted(self, swap_id: str, body: dict, user=None) -> dict:
+        """Record a transaction sent by the taker's browser wallet.
+
+        Network waits run outside the swap lock so one user cannot block the
+        app, and only a few waits run at the same time.
+        """
+        kind = body.get("kind")
+        if kind not in ("lock_eth", "claim_eth", "refund_eth",
+                        "lock_qsc", "claim_qsc", "refund_qsc"):
+            raise ApiError("unknown transaction kind")
+        if kind.endswith("_eth"):
+            tx = str(body.get("tx") or "")
+            if (len(tx) != 66 or not tx.startswith("0x")
+                    or any(c not in HEX for c in tx[2:])):
+                raise ApiError("invalid transaction hash")
+            self._check_submitted_owner(swap_id, user)
+            self._wait_for_eth_receipt(tx)
+            with self._swap_lock(swap_id):
+                t = self._load(self.taker.store, swap_id)
+                if t is None:
+                    raise ApiError("swap not found", 404)
+                if not self._owns(t, user):
+                    raise ApiError("this swap belongs to another wallet", 403)
+                if kind == "lock_eth":
+                    self.taker.taker_mark_eth_lock(t, tx)
+                elif kind == "claim_eth":
+                    self.taker.taker_mark_eth_claim(t, tx)
+                else:
+                    self.taker.taker_mark_eth_refund(t, tx)
+                m = self._load(self.maker.store, swap_id)
+            return self._view(t, m, time.time(), self._qsc_height())
+        sig = str(body.get("signature") or "").removeprefix("0x")
+        if not sig or any(c not in HEX for c in sig):
+            raise ApiError("invalid transaction signature")
+        with self._swap_lock(swap_id):
+            t = self._load(self.taker.store, swap_id)
+            if t is None:
+                raise ApiError("swap not found", 404)
+            if not self._owns(t, user):
+                raise ApiError("this swap belongs to another wallet", 403)
+            pending = self._peek_pending(swap_id, kind)
+        txhash, tx = self._submit_signed_qsc(pending, sig)
+        with self._swap_lock(swap_id):
+            # Check ownership again after the wait, like the ETH branch.
+            t = self._load(self.taker.store, swap_id)
+            if t is None:
+                raise ApiError("swap not found", 404)
+            if not self._owns(t, user):
+                raise ApiError("this swap belongs to another wallet", 403)
+            if kind == "lock_qsc":
+                lock_id, rec_b64 = self.qsc.lock_record_from_tx(tx)
+                self.taker.taker_mark_qsc_lock(t, lock_id, rec_b64)
+            elif kind == "claim_qsc":
+                self.taker.taker_mark_qsc_claim(t, txhash)
+            else:
+                self.taker.taker_mark_qsc_refund(t, txhash)
+            self._pop_pending(swap_id, kind)
+            m = self._load(self.maker.store, swap_id)
+        return self._view(t, m, time.time(), self._qsc_height())
+
+    def cancel(self, swap_id: str, user=None) -> dict:
+        """Mark a taker order failed when its lock was never sent."""
+        with self._swap_lock(swap_id):
+            t = self._load(self.taker.store, swap_id)
+            if t is None:
+                raise ApiError("swap not found", 404)
+            if not self._owns(t, user):
+                raise ApiError("this swap belongs to another wallet", 403)
+            m = self._load(self.maker.store, swap_id)
+            if t.status in ("complete", "refunded", "failed"):
+                raise ApiError("swap is already finished")
+            if m is not None or self._taker_has_lock(t):
+                raise ApiError("funds are already locked; "
+                               "the swap cannot be cancelled")
+            if t.direction == "eth_to_qsc" and self._browser_taker(t):
+                swap = self._eth_swap(t.hash_eth_hex)
+                if swap is not None and swap.status != "none":
+                    raise ApiError("funds are already locked; "
+                                   "the swap cannot be cancelled", 409)
+            t.status = "failed"
+            t.note("cancelled before lock")
+            self.taker.store.save(t)
+        return self._view(t, m, time.time(), self._qsc_height())
+
+    def settle(self, swap_id: str) -> dict:
+        with self._swap_lock(swap_id):
+            m = self._load(self.maker.store, swap_id)
+            if m is None:
+                raise ApiError("maker position not found", 404)
+            if m.direction == "eth_to_qsc":
+                self.maker.maker_settle_a(m)
+            else:
+                self.maker.maker_settle_b(m)
+            t = self._load(self.taker.store, swap_id)
+            m = self._load(self.maker.store, swap_id)
+        return self._view(t, m, time.time(), self._qsc_height())
+
+    def dev_fund(self) -> dict:
+        if self.devnet_dir is None:
+            raise ApiError("devnet faucet is not enabled")
+        if not isinstance(self.qsc, QscChain):
+            raise ApiError("devnet faucet needs a real QSC node")
+        from qsc.crypto.slhdsa import KeyPair
+        vdata = json.loads(
+            (self.devnet_dir / "pos-validator.json").read_text())
+        validator = KeyPair.from_keys(
+            bytes.fromhex(vdata["public_key"]),
+            bytes.fromhex(vdata["secret_key"]), vdata["algorithm"])
+        result = {"qsc": [], "eth": []}
+        with self._create_lock:
+            for name, key in (("taker", self.taker_qsc),
+                              ("maker", self.maker_qsc)):
+                bal = self.qsc.balance(key.address)
+                if bal < 20 * SHOR_PER_QSC:
+                    txid = self.qsc.transfer(validator, key.address,
+                                             50 * SHOR_PER_QSC)
+                    result["qsc"].append({"wallet": name, "tx": txid})
+            for name, key in (("taker", self.taker_eth),
+                              ("maker", self.maker_eth)):
+                try:
+                    bal = self.eth.balance(key.address)
+                except Exception:
+                    bal = 0
+                if bal < 10 ** 18:
+                    try:
+                        self.eth.rpc("anvil_setBalance",
+                                     [key.address, hex(10 ** 19)])
+                        result["eth"].append({"wallet": name, "amount": "10"})
+                    except Exception as exc:
+                        result["eth"].append({"wallet": name,
+                                              "error": str(exc)})
+        return result
+
+    # ---- background maker worker ------------------------------------
+    def _pending_path(self, swap_id: str, kind: str) -> Path:
+        return self.state_dir / "pending" / f"{swap_id}-{kind}.json"
+
+    def _store_pending(self, swap_id: str, kind: str, req: dict) -> None:
+        # Persist pending browser requests next to the swap records so a
+        # server restart during signing or confirmation loses nothing.
+        path = self._pending_path(swap_id, kind)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"tx": req["tx"], "at": time.time()}))
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+
+    def _pending_exists(self, swap_id: str, kind: str) -> bool:
+        return self._pending_path(swap_id, kind).exists()
+
+    def _peek_pending(self, swap_id: str, kind: str,
+                      max_age: float = 900):
+        path = self._pending_path(swap_id, kind)
+        try:
+            item = json.loads(path.read_text())
+        except (FileNotFoundError, ValueError):
+            raise ApiError("transaction request expired; try again")
+        if time.time() - float(item.get("at", 0)) > max_age:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            raise ApiError("transaction request expired; try again")
+        return item
+
+    def _pop_pending(self, swap_id: str, kind: str, max_age: float = 900):
+        item = self._peek_pending(swap_id, kind, max_age)
+        try:
+            self._pending_path(swap_id, kind).unlink()
+        except FileNotFoundError:
+            pass
+        return item
+
+    # ---- background maker worker ------------------------------------
+    def _worker_cycle(self) -> None:
+        """Process open swaps one by one, without the global lock.
+
+        Each swap takes only its own lock, so a slow chain call for one
+        swap cannot block API calls or the other swaps.
+        """
+        if self.settings.get("auto_accept"):
+            for t0 in self.taker.store.list():
+                with self._swap_lock(t0.id):
+                    t = self._load(self.taker.store, t0.id)
+                    if t is None or t.status in (
+                            "complete", "refunded", "failed"):
+                        continue
+                    if self._load(self.maker.store, t.id) is not None:
+                        continue
+                    if not self._taker_has_lock(t):
+                        continue
+                    if t.direction == "eth_to_qsc" and \
+                            time.time() >= int(t.eth_timeout):
+                        # The ETH lock expired; only the taker can refund now.
+                        continue
+                    try:
+                        self._accept_locked(t)
+                        log.info("auto-accepted swap %s", t.id[:12])
+                    except Exception as exc:
+                        log.warning("auto-accept %s failed: %s",
+                                    t.id[:12], exc)
+        # Recover ETH locks that exist on chain but are missing in a record.
+        for t0 in self.taker.store.list():
+            if t0.direction != "eth_to_qsc":
+                continue
+            if t0.eth_lock_tx and not t0.eth_lock_raw:
+                continue
+            if t0.status != "failed" and not t0.eth_lock_tx:
+                continue
+            with self._swap_lock(t0.id):
+                t = self._load(self.taker.store, t0.id)
+                if t is None or t.direction != "eth_to_qsc":
+                    continue
+                if t.eth_lock_tx and not t.eth_lock_raw:
+                    continue
+                if t.status != "failed" and not t.eth_lock_tx:
+                    continue
+                self._recover_eth_lock(t, self.taker, self.taker.store,
+                                       t.taker_eth)
+        # Recover QSC locks that the taker sent but whose reply was lost.
+        for t0 in self.taker.store.list():
+            if (t0.direction != "qsc_to_eth" or t0.qsc_lock_tx
+                    or not t0.qsc_lock_unconfirmed
+                    or t0.status in ("complete", "refunded", "failed")):
+                continue
+            with self._swap_lock(t0.id):
+                t = self._load(self.taker.store, t0.id)
+                if (t is None or t.direction != "qsc_to_eth"
+                        or t.qsc_lock_tx or not t.qsc_lock_unconfirmed
+                        or t.status in ("complete", "refunded", "failed")):
+                    continue
+                self._recover_taker_qsc_lock(t)
+        # Recover taker QSC claims and refunds that landed but were not
+        # recorded (for example a server restart while the reply waited).
+        for t0 in self.taker.store.list():
+            if (t0.status in ("complete", "refunded", "failed")
+                    or not t0.qsc_lock_tx or not t0.qsc_lock_record_b64):
+                continue
+            want_claim = (t0.direction == "eth_to_qsc"
+                          and not t0.qsc_claim_tx
+                          and self._pending_exists(t0.id, "claim_qsc"))
+            want_refund = (t0.direction == "qsc_to_eth"
+                           and not t0.qsc_refund_tx
+                           and self._pending_exists(t0.id, "refund_qsc"))
+            if not (want_claim or want_refund):
+                continue
+            with self._swap_lock(t0.id):
+                t = self._load(self.taker.store, t0.id)
+                if t is None or t.status in (
+                        "complete", "refunded", "failed"):
+                    continue
+                self._recover_taker_qsc_spend(t)
+        for m0 in self.maker.store.list():
+            if m0.status in ("complete", "refunded"):
+                continue
+            with self._swap_lock(m0.id):
+                m = self._load(self.maker.store, m0.id)
+                if m is None or m.status in ("complete", "refunded"):
+                    continue
+                if (m.direction == "qsc_to_eth"
+                        and (not m.eth_lock_tx or m.eth_lock_raw)):
+                    self._recover_eth_lock(m, self.maker, self.maker.store,
+                                           m.maker_eth)
+                    m = self._load(self.maker.store, m.id) or m
+                if (m.direction == "eth_to_qsc" and not m.qsc_lock_tx
+                        and not self._recover_qsc_lock(m)):
+                    continue
+                if (m.direction == "eth_to_qsc" and m.qsc_lock_tx
+                        and not m.gas_topup_tx and not m.gas_topup_skipped):
+                    self._ensure_gas_topup(m)
+                    m = self._load(self.maker.store, m.id) or m
+                try:
+                    if m.direction == "eth_to_qsc":
+                        self.maker.maker_settle_a(m)
+                    else:
+                        self.maker.maker_settle_b(m)
+                except Exception as exc:
+                    log.warning("auto-settle %s failed: %s", m.id[:12], exc)
+
+    def _recover_eth_lock(self, r, engine, store, initiator: str) -> bool:
+        """Record an ETH lock that exists on chain but not in the record.
+
+        Covers the taker lock (browser or server key) and the maker lock.
+        If the signed raw tx is saved and the lock is not on chain, send it
+        again before a block scan. Attempts are rate-limited per record.
+        """
+        now = int(time.time())
+        if now - int(r.eth_lock_checked_at or 0) < 60:
+            return False
+        r.eth_lock_checked_at = now
+        store.save(r)
+        swap = self._eth_swap(r.hash_eth_hex)
+        if swap is not None and swap.status == "none":
+            swap = None
+        if swap is not None and swap.initiator.lower() != initiator.lower():
+            return False
+        tx = r.eth_lock_tx
+        if swap is None:
+            if (r.eth_lock_raw
+                    and now - int(r.eth_lock_rebroadcast_at or 0) >= 60):
+                r.eth_lock_rebroadcast_at = now
+                store.save(r)
+                resend = getattr(self.eth, "resend_raw", None)
+                if resend is not None:
+                    try:
+                        resend(r.eth_lock_raw)
+                    except Exception as exc:
+                        log.warning("eth rebroadcast %s failed: %s",
+                                    r.id[:12], exc)
+                swap = self._eth_swap(r.hash_eth_hex)
+                if swap is not None and swap.status == "none":
+                    swap = None
+        if not tx:
+            finder = getattr(self.eth, "find_lock_tx", None)
+            if finder is not None:
+                # Only the blocks since the order was made can hold its lock.
+                # A wide scan is slow and blocks the worker for every swap.
+                block_seconds = max(
+                    1, int(getattr(self.eth, "BLOCK_SECONDS", 12)))
+                scan = max(1, int((now - int(r.created_at or now))
+                                  / block_seconds) + 4)
+                try:
+                    try:
+                        tx = finder(r.hash_eth_hex, scan_blocks=scan)
+                    except TypeError:
+                        tx = finder(r.hash_eth_hex)
+                except Exception as exc:
+                    log.warning("lock lookup %s failed: %s", r.id[:12], exc)
+                    return False
+        if swap is None or not tx:
+            return False
+        if r.eth_lock_tx and not r.eth_lock_raw:
+            return False
+        try:
+            if engine is self.maker:
+                self.maker.maker_mark_eth_lock(r, tx)
+            else:
+                if r.status == "failed":
+                    r.status = "open"
+                    r.note("lock found on chain")
+                self.taker.taker_mark_eth_lock(r, tx)
+            log.info("found ETH lock for swap %s", r.id[:12])
+            return True
+        except Exception as exc:
+            log.warning("lock recovery %s failed: %s", r.id[:12], exc)
+            return False
+
+    def _recover_taker_qsc_lock(self, t) -> bool:
+        """Record a taker QSC lock that landed after a lost reply."""
+        finder = getattr(self.qsc, "find_create_lock_tx", None)
+        if finder is None:
+            return False
+        try:
+            found = finder(bytes.fromhex(t.taker_qsc),
+                           bytes.fromhex(t.maker_qsc),
+                           int(t.amount_qsc_shor),
+                           bytes.fromhex(t.hash_qsc_hex))
+        except Exception as exc:
+            log.warning("qsc lock lookup %s failed: %s", t.id[:12], exc)
+            return False
+        if not found:
+            return False
+        lock_id, rec = found
+        try:
+            t.qsc_lock_tx = lock_id
+            t.qsc_lock_record_b64 = rec
+            t.qsc_lock_unconfirmed = False
+            t.note("qsc lock found on chain")
+            self.taker.store.save(t)
+        except Exception as exc:
+            log.warning("taker qsc lock recovery %s failed: %s",
+                        t.id[:12], exc)
+            return False
+        log.info("found taker QSC lock for swap %s", t.id[:12])
+        return True
+
+    def _ensure_gas_topup(self, m) -> None:
+        """Retry a missing QSC gas top-up while the claim window is open."""
+        height = self._qsc_height()
+        if height is None or height >= int(m.qsc_refund_height):
+            return
+        taker = bytes.fromhex(m.taker_qsc)
+        amount = self.maker.qsc_claim_topup(m.taker_qsc)
+        if amount <= 0:
+            m.gas_topup_skipped = True
+            m.note("taker has enough QSC for the claim fee")
+            self.maker.store.save(m)
+            return
+        try:
+            tx = self.qsc.transfer(self.maker_qsc, taker, amount)
+        except Exception as exc:
+            log.warning("gas top-up %s failed: %s", m.id[:12], exc)
+            return
+        m.gas_topup_tx = tx
+        m.note("qsc gas top-up sent")
+        self.maker.store.save(m)
+
+    def _recover_taker_qsc_spend(self, t) -> bool:
+        """Record a taker QSC claim or refund that is already on chain."""
+        try:
+            info = self.qsc.lock_status(t.qsc_lock_tx, from_height=1,
+                                        record_b64=t.qsc_lock_record_b64)
+        except Exception:
+            return False
+        want = "claimed" if t.direction == "eth_to_qsc" else "refunded"
+        if info.status != want or not info.tx_hash:
+            return False
+        kind = "claim_qsc" if want == "claimed" else "refund_qsc"
+        if want == "claimed":
+            t.qsc_claim_tx = info.tx_hash
+            t.status = "complete"
+            t.note("qsc claimed")
+        else:
+            t.qsc_refund_tx = info.tx_hash
+            t.status = "refunded"
+            t.note("qsc refunded")
+        self.taker.store.save(t)
+        try:
+            self._pending_path(t.id, kind).unlink()
+        except FileNotFoundError:
+            pass
+        log.info("found QSC %s for swap %s", kind, t.id[:12])
+        return True
+
+    def _recover_qsc_lock(self, m) -> bool:
+        """Record a maker QSC lock that landed after the reply was lost."""
+        finder = getattr(self.qsc, "find_create_lock_tx", None)
+        if finder is None:
+            return False
+        try:
+            found = finder(bytes.fromhex(m.maker_qsc),
+                           bytes.fromhex(m.taker_qsc),
+                           int(m.amount_qsc_shor),
+                           bytes.fromhex(m.hash_qsc_hex))
+        except Exception as exc:
+            log.warning("qsc lock lookup %s failed: %s", m.id[:12], exc)
+            return False
+        if not found:
+            return False
+        lock_id, rec = found
+        m.qsc_lock_tx = lock_id
+        m.qsc_lock_record_b64 = rec
+        m.note("qsc lock found on chain")
+        self.maker.store.save(m)
+        t = self._load(self.taker.store, m.id)
+        if t is not None and (int(t.qsc_unlock_height) != int(m.qsc_unlock_height)
+                              or int(t.qsc_refund_height) != int(m.qsc_refund_height)):
+            t.qsc_unlock_height = int(m.qsc_unlock_height)
+            t.qsc_refund_height = int(m.qsc_refund_height)
+            t.note("QSC lock window moved forward")
+            self.taker.store.save(t)
+        log.info("found QSC lock for swap %s", m.id[:12])
+        return True
+
+    def start_worker(self, interval: float = 2.0) -> None:
+        def loop():
+            while True:
+                try:
+                    self._worker_cycle()
+                except Exception as exc:
+                    log.warning("worker error: %s", exc)
+                time.sleep(interval)
+        threading.Thread(target=loop, daemon=True, name="swap-worker").start()
+
+
+def _session_secret(state_dir, provided=None) -> str:
+    if provided:
+        return provided
+    path = Path(state_dir) / "session_secret"
+    if path.exists():
+        return path.read_text().strip()
+    value = secrets.token_hex(32)
+    path.write_text(value)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return value
+
+
+def _wallet_identity(body: dict) -> dict:
+    pk_hex = str(body.get("pk") or "").removeprefix("0x").strip().lower()
+    addr_in = str(body.get("address") or "").strip()
+    if not pk_hex:
+        raise ApiError("public key is required")
+    try:
+        pk = bytes.fromhex(pk_hex)
+    except ValueError:
+        raise ApiError("invalid QSC public key")
+    scheme = scheme_from_public_key(pk)
+    if scheme is None:
+        raise ApiError("unsupported QSC public key")
+    try:
+        if addr_in:
+            if addr_in[:1] in ("Q", "q"):
+                addr = address_from_string("Q" + addr_in[1:])
+            else:
+                addr = bytes.fromhex(addr_in.removeprefix("0x"))
+        else:
+            addr = address_from_pk(pk)
+    except (ValueError, TypeError):
+        raise ApiError("invalid QSC address or public key")
+    if address_from_pk(pk) != addr:
+        raise ApiError("address does not match the public key")
+    return {"qsc": addr.hex(), "pk": pk_hex, "scheme": scheme,
+            "qaddress": address_to_string(addr)}
+
+
+def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
+               *, qsc=None, eth=None, settings=None, devnet_dir=None,
+               start_worker=True, worker_interval=2.0, password=None,
+               session_secret=None, cookie_secure=False, require_login=True):
+    core = SwapApp(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
+                   qsc=qsc, eth=eth, settings=settings, devnet_dir=devnet_dir)
+    app = Flask(__name__, static_folder=None)
+    app.config["JSON_SORT_KEYS"] = False
+    app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
+    app.extensions["qsc_swap"] = core
+    app.secret_key = _session_secret(state_dir, session_secret)
+    app.config.update(SESSION_COOKIE_HTTPONLY=True,
+                      SESSION_COOKIE_SAMESITE="Lax",
+                      SESSION_COOKIE_SECURE=bool(cookie_secure))
+    auth_on = bool(require_login)
+    core.auth_on = auth_on
+
+    # The Android MetaMask in-app browser does not send the session cookie on
+    # some requests. The QSC login also returns a token in the login reply;
+    # the page sends it in this header, and the cookie stays as a fallback.
+    SESSION_HEADER = "X-QSwap-Session"
+
+    def _header_sid():
+        token = (request.headers.get(SESSION_HEADER) or "").strip()
+        return token if token and core.get_session(token) else None
+
+    def current_user():
+        sid = _header_sid()
+        if sid:
+            return core.get_session(sid)
+        sid = session.get("sid")
+        if not sid or session.get("login_kind") != "qsc":
+            return None
+        return core.get_session(sid)
+
+    def is_admin():
+        return session.get("role") == "admin"
+
+    def is_loopback():
+        addr = request.remote_addr or ""
+        if addr in ("127.0.0.1", "::1"):
+            # Behind the TLS proxy the peer is always loopback. The proxy
+            # sets X-Real-IP to the real client address.
+            real = (request.headers.get("X-Real-IP") or "").strip()
+            if real:
+                addr = real
+        return addr in ("127.0.0.1", "::1", "localhost") or \
+            addr.startswith("127.")
+
+    def _client_ip():
+        addr = request.remote_addr or ""
+        if addr in ("127.0.0.1", "::1"):
+            real = (request.headers.get("X-Real-IP") or "").strip()
+            if real:
+                addr = real
+        return addr
+
+    wallet_attempts: dict = {}
+    wallet_attempts_lock = threading.Lock()
+
+    def _rate_limited(bucket: str, limit: int = 30,
+                      window: float = 600.0) -> bool:
+        """Limit expensive or sensitive requests per IP."""
+        now = time.time()
+        key = (bucket, _client_ip())
+        with wallet_attempts_lock:
+            for old in [k for k, v in wallet_attempts.items()
+                        if now - v[0] > window]:
+                wallet_attempts.pop(old, None)
+            first, count = wallet_attempts.get(key, (now, 0))
+            if now - first > window:
+                first, count = now, 0
+            if count >= limit:
+                return True
+            wallet_attempts[key] = (first, count + 1)
+        return False
+
+    @app.after_request
+    def _no_store_api(resp):
+        if request.path.startswith("/api/"):
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    if auth_on:
+        @app.before_request
+        def _require_login():
+            if not request.path.startswith("/api/") or \
+                    request.path in ("/api/login", "/api/login/challenge",
+                                     "/api/logout", "/api/swap-wallet/create",
+                                     "/api/swap-wallet/recover", "/api/wallet/address",
+                                     "/api/cb-open", "/api/mm-open"):
+                return None
+            if _header_sid():
+                return None
+            if not session.get("auth"):
+                return jsonify({"error": "login required"}), 401
+            if (session.get("login_kind") == "qsc"
+                    and not core.get_session(session.get("sid"))):
+                # Server restart dropped the in-memory wallet session.
+                session.clear()
+                return jsonify({"error": "login required"}), 401
+            return None
+
+    @app.post("/api/wallet/address")
+    def api_wallet_address():
+        try:
+            ident = _wallet_identity(request.get_json(silent=True) or {})
+        except ApiError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"address": ident["qaddress"],
+                        "scheme": ident["scheme"]})
+
+    @app.post("/api/login/challenge")
+    def api_login_challenge():
+        if _rate_limited("challenge", 60, 600.0):
+            return jsonify({"error":
+                            "too many login requests; try again later"}), 429
+        try:
+            ident = _wallet_identity(request.get_json(silent=True) or {})
+        except ApiError as exc:
+            return jsonify({"error": str(exc)}), 400
+        nonce = secrets.token_hex(16)
+        message = (f"QSwap login\nNetwork: {cfg.name}\n"
+                   f"Address: {ident['qaddress']}\nNonce: {nonce}")
+        now = time.time()
+        for key in [k for k, v in list(core.challenges.items())
+                    if now - float(v["at"]) > 900]:
+            core.challenges.pop(key, None)
+        if len(core.challenges) >= core.MAX_CHALLENGES:
+            return jsonify({"error":
+                            "too many login requests; try again later"}), 429
+        cid = secrets.token_hex(16)
+        # Keep the full public key and message server-side; the signed cookie
+        # then only holds the challenge id and stays small.
+        core.challenges[cid] = {**ident, "message": message, "at": now}
+        session["challenge_id"] = cid
+        return jsonify({"message": message, "address": ident["qaddress"],
+                        "scheme": ident["scheme"]})
+
+    @app.post("/api/login")
+    def api_login():
+        body = request.get_json(silent=True) or {}
+        if password and body.get("password") is not None \
+                and not body.get("signature"):
+            if _rate_limited("password", 10, 900.0):
+                return jsonify({"error":
+                                "too many login attempts; try again later"}), 429
+            given = str(body.get("password") or "")
+            if hmac.compare_digest(given.encode(), password.encode()):
+                old = session.get("sid")
+                if old:
+                    core.sessions.pop(old, None)
+                session.clear()
+                session["auth"] = True
+                session["login_kind"] = "password"
+                session["role"] = "admin"
+                return jsonify({"ok": True})
+            time.sleep(0.5)
+            return jsonify({"error": "wrong password"}), 401
+        if _rate_limited("login", 60, 600.0):
+            return jsonify({"error":
+                            "too many login requests; try again later"}), 429
+        cid = session.get("challenge_id")
+        challenge = core.challenges.get(cid) if cid else None
+        try:
+            if not challenge:
+                raise ApiError("request a login challenge first", 400)
+            if time.time() - float(challenge["at"]) > 300:
+                core.challenges.pop(cid, None)
+                session.pop("challenge_id", None)
+                raise ApiError("login request expired", 400)
+            ident = _wallet_identity(body)
+            if any(ident[k] != challenge[k]
+                   for k in ("qsc", "pk", "scheme")):
+                raise ApiError("login request does not match the challenge",
+                               400)
+            sig = str(body.get("signature") or "").removeprefix("0x").strip()
+            if not sig:
+                raise ApiError("signature is required", 400)
+            ok = qsc_verify(bytes.fromhex(ident["pk"]),
+                            challenge["message"].encode("utf-8"),
+                            bytes.fromhex(sig))
+            if not ok:
+                raise ApiError("invalid signature", 401)
+        except ApiError as exc:
+            return jsonify({"error": str(exc)}), exc.status
+        except (ValueError, TypeError):
+            return jsonify({"error": "invalid signature"}), 401
+        core.challenges.pop(cid, None)
+        old = session.get("sid")
+        if old:
+            core.sessions.pop(old, None)
+        sid = core.new_session({
+            "qsc": ident["qsc"], "pk": ident["pk"],
+            "scheme": ident["scheme"], "qaddress": ident["qaddress"]})
+        session.clear()
+        session["auth"] = True
+        session["login_kind"] = "qsc"
+        session["sid"] = sid
+        return jsonify({"ok": True, "address": ident["qaddress"],
+                        "scheme": ident["scheme"], "token": sid})
+
+    @app.post("/api/logout")
+    def api_logout():
+        sids = {session.get("sid"),
+                (request.headers.get(SESSION_HEADER) or "").strip()}
+        for sid in sids:
+            if sid:
+                core.sessions.pop(sid, None)
+        cid = session.get("challenge_id")
+        if cid:
+            core.challenges.pop(cid, None)
+        session.clear()
+        return jsonify({"ok": True})
+
+    def run(fn):
+        try:
+            return jsonify(fn())
+        except ApiError as exc:
+            return jsonify({"error": str(exc)}), exc.status
+        except SwapError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except Exception:
+            # Keep RPC URLs, node messages and stack details in the log.
+            log.exception("request failed")
+            return jsonify({"error": "the server failed to finish the "
+                                     "request; try again"}), 500
+
+    @app.get("/")
+    def index():
+        return send_from_directory(WEB_DIR, "index.html")
+
+    @app.get("/app.js")
+    def app_js():
+        return send_from_directory(WEB_DIR, "app.js")
+
+    @app.get("/i18n.js")
+    def i18n_js():
+        return send_from_directory(WEB_DIR, "i18n.js")
+
+    @app.get("/qsc_wallet.js")
+    def qsc_wallet_js():
+        return send_from_directory(WEB_DIR, "qsc_wallet.js")
+
+    @app.get("/qsc_keys.js")
+    def qsc_keys_js():
+        return send_from_directory(WEB_DIR, "qsc_keys.js")
+
+    @app.get("/styles.css")
+    def styles_css():
+        return send_from_directory(WEB_DIR, "styles.css")
+
+    @app.get("/vendor/<path:name>")
+    def vendor_file(name):
+        return send_from_directory(WEB_DIR / "vendor", name)
+
+    def wallet_app_open(fetch_intent, param):
+        target = (request.args.get("url") or "").strip()
+        parts = urllib.parse.urlsplit(target)
+        host = (request.host or "").lower()
+        if (parts.scheme != "https" or parts.netloc.lower() != host
+                or not parts.path.startswith("/swap")):
+            return jsonify({"error": "bad url"}), 400
+        try:
+            intent = fetch_intent(target)
+        except ApiError as exc:
+            return jsonify({"error": str(exc)}), exc.status
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 502
+        out = _rewrite_intent_fallback(
+            intent, _missing_fallback_url(target, param))
+        resp = jsonify({"url": out})
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.get("/api/cb-open")
+    def api_cb_open():
+        return wallet_app_open(_fetch_coinbase_intent, "cbmissing")
+
+    @app.get("/api/mm-open")
+    def api_mm_open():
+        return wallet_app_open(_fetch_metamask_intent, "mmmissing")
+
+    @app.get("/api/status")
+    def api_status():
+        def status_with_auth():
+            out = core.status(current_user())
+            out["auth"] = auth_on
+            return out
+        return run(status_with_auth)
+
+    @app.get("/api/swaps")
+    def api_swaps():
+        return run(lambda: core.list_views(current_user()))
+
+    @app.post("/api/swaps")
+    def api_create_swap():
+        return run(lambda: core.create_swap(
+            request.get_json(silent=True) or {}, current_user()))
+
+    @app.get("/api/swaps/<swap_id>")
+    def api_swap(swap_id):
+        return run(lambda: core.get_view(swap_id, current_user()))
+
+    @app.post("/api/swaps/<swap_id>/<action>")
+    def api_action(swap_id, action):
+        user = current_user()
+        if action in ("accept", "settle") and not core.is_maker(user):
+            return jsonify({"error": "maker only"}), 403
+        handlers = {"accept": core.accept,
+                    "claim": lambda i: core.claim(
+                        i, user, request.get_json(silent=True) or {}),
+                    "refund": lambda i: core.refund(i, user),
+                    "settle": core.settle,
+                    "cancel": lambda i: core.cancel(i, user)}
+
+        fn = handlers.get(action)
+        if fn is None:
+            return jsonify({"error": "unknown action"}), 404
+        return run(lambda: fn(swap_id))
+
+    @app.post("/api/swaps/<swap_id>/submitted")
+    def api_submitted(swap_id):
+        return run(lambda: core.submitted(
+            swap_id, request.get_json(silent=True) or {}, current_user()))
+
+    @app.post("/api/settings")
+    def api_settings():
+        if not core.is_maker(current_user()):
+            return jsonify({"error": "maker only"}), 403
+        return run(lambda: {"settings": core.update_settings(
+            request.get_json(silent=True) or {})})
+
+    @app.post("/api/dev/fund")
+    def api_fund():
+        if not (core.is_maker(current_user()) or is_loopback()):
+            return jsonify({"error": "maker or local only"}), 403
+        return run(core.dev_fund)
+
+    if start_worker:
+        core.start_worker(worker_interval)
+    return app
+
+
+def load_or_create_keys(state_dir):
+    keys_dir = Path(state_dir) / "keys"
+    keys_dir.mkdir(parents=True, exist_ok=True)
+
+    def qsc_key(name):
+        path = keys_dir / f"{name}_qsc.json"
+        if path.exists():
+            return load_qsc_key(path)
+        key = generate_qsc_key("ml_dsa_44")
+        save_qsc_key(key, path)
+        return key
+
+    def eth_key(name):
+        path = keys_dir / f"{name}_eth.key"
+        if path.exists():
+            return Account.from_key(path.read_text().strip())
+        acct = Account.create()
+        path.write_text(acct.key.hex())
+        os.chmod(path, 0o600)
+        return acct
+
+    return (qsc_key("taker"), eth_key("taker"),
+            qsc_key("maker"), eth_key("maker"))
+
+
+def default_state_dir() -> str:
+    """State folder: QSC_SWAP_STATE_DIR, or ./state in the project."""
+    env_dir = os.environ.get("QSC_SWAP_STATE_DIR")
+    if env_dir:
+        return env_dir
+    root = Path(__file__).resolve().parents[2]
+    if (root / "pyproject.toml").is_file():
+        return str(root / "state")
+    return os.path.expanduser("~/.qsc_swap/web")
+
+
+def main(argv=None) -> int:
+    env = os.environ
+    parser = argparse.ArgumentParser(
+        prog="qsc-swap-web",
+        description="Web app for QSC <-> ETH atomic swaps")
+    parser.add_argument("--network", default=env.get("QSC_SWAP_NETWORK", "sepolia"))
+    parser.add_argument("--config", default=None)
+    parser.add_argument("--state-dir", default=default_state_dir())
+    parser.add_argument("--qsc-node", default=env.get("QSC_SWAP_QSC_NODE"))
+    parser.add_argument("--eth-rpc", default=env.get("QSC_SWAP_ETH_RPC"))
+    parser.add_argument("--devnet-dir",
+                        default=env.get("QSC_DEVNET_DIR") or None)
+    parser.add_argument("--host", default=env.get("QSC_SWAP_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int,
+                        default=int(env.get("QSC_SWAP_PORT", "8090")))
+    parser.add_argument("--no-auto-maker", action="store_true",
+                        help="the maker desk does not accept orders by itself")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    cfg = load_config(args.network, args.config)
+    if args.qsc_node:
+        cfg.qsc_node = args.qsc_node
+    if args.eth_rpc:
+        cfg.eth_rpc = args.eth_rpc
+    password = env.get("QSC_SWAP_PASSWORD") or None
+    cookie_secure = env.get("QSC_SWAP_COOKIE_SECURE") == "1"
+    tq, te, mq, me = load_or_create_keys(args.state_dir)
+    overrides = {"auto_accept": False} if args.no_auto_maker else None
+    app = create_app(cfg, args.state_dir, tq, te, mq, me,
+                     settings=overrides, devnet_dir=args.devnet_dir,
+                     password=password, cookie_secure=cookie_secure)
+    print(f"QSC <-> ETH swap app: http://{args.host}:{args.port} "
+          f"(network {cfg.name}, login on)", flush=True)
+    app.run(host=args.host, port=args.port, threaded=True, use_reloader=False)
+    return 0
+
+
+def create_app_from_env():
+    """WSGI factory for gunicorn. Reads QSC_SWAP_* variables."""
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    env = os.environ
+    cfg = load_config(env.get("QSC_SWAP_NETWORK", "sepolia"))
+    if env.get("QSC_SWAP_QSC_NODE"):
+        cfg.qsc_node = env["QSC_SWAP_QSC_NODE"]
+    if env.get("QSC_SWAP_ETH_RPC"):
+        cfg.eth_rpc = env["QSC_SWAP_ETH_RPC"]
+    state_dir = default_state_dir()
+    tq, te, mq, me = load_or_create_keys(state_dir)
+    return create_app(cfg, state_dir, tq, te, mq, me,
+                      password=env.get("QSC_SWAP_PASSWORD") or None,
+                      cookie_secure=env.get("QSC_SWAP_COOKIE_SECURE") == "1")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
