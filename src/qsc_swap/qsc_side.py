@@ -1,0 +1,741 @@
+"""QSC side: build, sign, submit and read native timelock transactions.
+
+Uses QSC_node's own Python classes for payloads, validation and serialization.
+The swap helper only adds client-side chain identity and fee handling, because
+the public gRPC API has no timelock methods yet.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import grpc
+
+from qsc.core import pos, timelock
+from qsc.core.txs.CreateTimelockTransaction import CreateTimelockTransaction
+from qsc.core.txs.ClaimTimelockTransaction import ClaimTimelockTransaction
+from qsc.core.txs.RefundTimelockTransaction import RefundTimelockTransaction
+from qsc.core.txs.Transaction import (
+    Transaction, scheme_tag_activation_height, tx_version_at)
+from qsc.core.txs.TransferTransaction import TransferTransaction
+from qsc.crypto.address import (address_from_pk, address_from_string,
+                                address_to_string)
+from qsc.crypto.slhdsa import SCHEMES, KeyPair, scheme_id
+from qsc.generated import qsc_pb2, qsc_pb2_grpc
+
+from .crypto import qsc_secret_hash
+
+# Size bound for one taker ClaimTimelock tx. The largest supported signature
+# scheme (SLH-DSA-SHA2-256s) has a 29,792-byte signature.
+TAKER_CLAIM_TX_BYTES = 32_000
+
+
+def generate_qsc_key(scheme: str = "ml_dsa_44") -> KeyPair:
+    return KeyPair.generate(scheme)
+
+
+def save_qsc_key(key: KeyPair, path: str | os.PathLike) -> None:
+    """Plain local key file for the CLI MVP. Keep it mode 0600."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"scheme": key.scheme, "pk": key.pk.hex(), "sk": key.sk.hex(),
+               "qaddress": key.qaddress}
+    p.write_text(json.dumps(payload, indent=2))
+    os.chmod(p, 0o600)
+
+
+def load_qsc_key(path: str | os.PathLike) -> KeyPair:
+    data = json.loads(Path(path).read_text())
+    return KeyPair.from_keys(bytes.fromhex(data["pk"]), bytes.fromhex(data["sk"]),
+                             data["scheme"])
+
+
+def _fresh_tx(tx: Transaction) -> Transaction:
+    """New wrapper over the same protobuf data, with clean hash caches.
+
+    Uses only the public from_pbdata() API instead of resetting private
+    cache fields on the QSC_node Transaction object.
+    """
+    return Transaction.from_pbdata(tx.pbdata)
+
+
+def sign_tx(tx: Transaction, key: KeyPair, height: int, chain_id: bytes) -> Transaction:
+    """Sign a transaction for an explicit next-block height and chain ID."""
+    pb = tx.pbdata
+    tx.signature_scheme = (scheme_id(key.scheme)
+                           if height >= scheme_tag_activation_height() else 0)
+    pb.version = tx_version_at(height)
+    tx = _fresh_tx(tx)
+    pb.signature = key.sign(tx.get_signable_hash(chain_id))
+    tx = _fresh_tx(tx)
+    pb.transaction_hash = tx.generate_txhash(chain_id)
+    return tx
+
+
+def _build_create(key, beneficiary, amount, unlock_height, refund_height,
+                  secret_hash, fee):
+    # Built field by field: the node's static create() validates against the
+    # default v1 envelope, which rejects 64-byte post-fork lock ids/hashes.
+    tx = CreateTimelockTransaction()
+    pb = tx.pbdata
+    pb.public_key = bytes(key.pk)
+    d = pb.create_timelock
+    d.beneficiary = bytes(beneficiary)
+    d.amount = int(amount)
+    d.unlock_height = int(unlock_height)
+    d.refund_height = int(refund_height)
+    d.secret_hash = bytes(secret_hash or b"")
+    pb.fee = int(fee)
+    return tx
+
+
+def _build_claim(key, lock_id, record, secret, fee):
+    tx = ClaimTimelockTransaction()
+    pb = tx.pbdata
+    pb.public_key = bytes(key.pk)
+    c = pb.claim_timelock
+    c.timelock = bytes(lock_id)
+    c.secret = bytes(secret or b"")
+    c.record.CopyFrom(record)
+    pb.fee = int(fee)
+    return tx
+
+
+def _build_refund(key, lock_id, record, fee):
+    tx = RefundTimelockTransaction()
+    pb = tx.pbdata
+    pb.public_key = bytes(key.pk)
+    r = pb.refund_timelock
+    r.timelock = bytes(lock_id)
+    r.record.CopyFrom(record)
+    pb.fee = int(fee)
+    return tx
+
+
+def _build_transfer(key, to_address, amount, fee):
+    tx = TransferTransaction()
+    pb = tx.pbdata
+    pb.public_key = bytes(key.pk)
+    pb.transfer.addrs_to.append(bytes(to_address))
+    pb.transfer.amounts.append(int(amount))
+    pb.fee = int(fee)
+    return tx
+
+
+class QscRejectedError(RuntimeError):
+    """The node clearly rejected a tx and it is not known on chain."""
+
+    def __init__(self, message: str, code: str | None = None):
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass
+class QscLockInfo:
+    status: str            # pending | open | claimed | refunded | unknown
+    block_number: int
+    secret_hex: str | None = None
+    tx_hash: str | None = None
+
+
+def _tx_hash_hex(pb_tx, tx) -> str | None:
+    try:
+        raw = bytes(getattr(pb_tx, "transaction_hash", b"") or b"")
+        if len(raw) not in (32, 64):
+            raw = bytes(tx.txhash)
+        return raw.hex() if len(raw) in (32, 64) else None
+    except Exception:
+        return None
+
+
+class _PubKey:
+    """A public key that can fill the builders but cannot sign."""
+
+    def __init__(self, pk: bytes):
+        self.pk = bytes(pk)
+
+
+class QscChain:
+    """Adapter over a QSC node's public gRPC API plus QSC_node tx classes."""
+
+    def __init__(self, target: str, keccak512_height: int = 0,
+                 confirmations: int = 1, timeout: float = 20.0,
+                 nonce_path=None):
+        node_fork = int(pos.KECCAK512_ACTIVATION_HEIGHT)
+        if int(keccak512_height) != node_fork:
+            raise ValueError(
+                "qsc_keccak512_height %s does not match QSC_node "
+                "KECCAK512_ACTIVATION_HEIGHT %s; update config/networks.json"
+                % (keccak512_height, node_fork))
+        self.target = target
+        self.keccak512_height = node_fork
+        self.confirmations = int(confirmations)
+        self.timeout = timeout
+        self._channel = grpc.insecure_channel(target)
+        self._stub = qsc_pb2_grpc.PublicAPIStub(self._channel)
+        self._chain_id: bytes | None = None
+        self._last_nonce: dict[bytes, int] = {}
+        self.nonce_path = Path(nonce_path) if nonce_path else None
+        if self.nonce_path and self.nonce_path.exists():
+            try:
+                saved = json.loads(self.nonce_path.read_text())
+                self._last_nonce = {
+                    bytes.fromhex(k): int(v) for k, v in saved.items()}
+            except Exception:
+                self._last_nonce = {}
+        self._scan_next: dict[str, int] = {}
+        self._status_cache: dict[str, QscLockInfo] = {}
+        self._records: dict[str, "qsc_pb2.TimelockRecord"] = {}
+        # Serialize sends from one key so two swaps cannot take the same nonce.
+        self._tx_lock = threading.RLock()
+
+    # ---- node state -------------------------------------------------
+    def _rpc(self, method, request):
+        """Call one public RPC and retry when the node rate-limits us."""
+        for attempt in range(6):
+            try:
+                return method(request, timeout=self.timeout)
+            except grpc.RpcError as exc:
+                if (exc.code() != grpc.StatusCode.RESOURCE_EXHAUSTED
+                        or attempt == 5):
+                    raise
+                time.sleep(0.3 * (attempt + 1))
+
+    def node_info(self):
+        return self._rpc(self._stub.GetNodeState,
+                         qsc_pb2.GetNodeStateReq()).info
+
+    def height(self) -> int:
+        return int(self.node_info().block_height)
+
+    def base_fee(self) -> int:
+        return int(getattr(self.node_info(), "base_fee", 0) or 0)
+
+    def claim_fee_estimate(self) -> int:
+        """QSC fee upper bound for one taker ClaimTimelock tx."""
+        return max(0, self.base_fee() * TAKER_CLAIM_TX_BYTES)
+
+    def chain_id(self) -> bytes:
+        if self._chain_id is None:
+            # Same rule as qsc.core.chainid: network id (genesis prev hash from
+            # config) + genesis block hash. The node reports the config value as
+            # network_id; the genesis block field can differ on a devnet.
+            info = self.node_info()
+            block = self._rpc(
+                self._stub.GetBlockByNumber,
+                qsc_pb2.GetBlockByNumberReq(block_number=0)).block
+            network_id = getattr(info, "network_id", b"") or b""
+            prev = (network_id.encode() if isinstance(network_id, str)
+                    else bytes(network_id))
+            if not prev:
+                prev = bytes(block.header.hash_header_prev)
+            self._chain_id = prev + bytes(block.header.hash_header)
+        return self._chain_id
+
+    def address_state(self, address: bytes):
+        return self._rpc(
+            self._stub.GetAddressState,
+            qsc_pb2.GetAddressStateReq(address=bytes(address))).state
+
+    def balance(self, address: bytes) -> int:
+        return int(self.address_state(address).balance)
+
+    # ---- build / sign / push ---------------------------------------
+    def _save_nonces(self) -> None:
+        if not self.nonce_path:
+            return
+        try:
+            self.nonce_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.nonce_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(
+                {addr.hex(): nonce
+                 for addr, nonce in self._last_nonce.items()}, indent=2))
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.nonce_path)
+        except OSError:
+            pass
+
+    def _reserve_nonce(self, address: bytes, nonce: int) -> None:
+        """Keep the highest nonce sent from an address, also across restarts."""
+        old = self._last_nonce.get(address)
+        if old is None or int(nonce) > old:
+            self._last_nonce[address] = int(nonce)
+            self._save_nonces()
+
+    def _release_nonce(self, address: bytes, old: int | None) -> None:
+        """Drop a nonce reservation after a clear node rejection."""
+        if old is None:
+            self._last_nonce.pop(address, None)
+        else:
+            self._last_nonce[address] = old
+        self._save_nonces()
+
+    def _tx_known(self, txhash_hex: str, wait: float = 0.0) -> bool:
+        """True when the node has this tx in its pool or in a block.
+
+        With ``wait`` > 0, poll for that many seconds: the node can accept a
+        tx before the transaction index shows it.
+        """
+        deadline = time.time() + max(0.0, float(wait))
+        while True:
+            try:
+                resp = self.get_transaction(txhash_hex)
+                tx = getattr(resp, "tx", None)
+                if tx is not None and bytes(tx.transaction_hash):
+                    return True
+            except Exception:
+                pass
+            if time.time() >= deadline:
+                return False
+            time.sleep(min(0.2, max(0.05, deadline - time.time())))
+
+    def _push(self, tx: Transaction) -> str:
+        txhash = bytes(tx.txhash).hex()
+        addr = bytes(tx.addr_from)
+        nonce = int(tx.pbdata.nonce)
+        # Reserve the nonce before sending: a lost reply does not prove the
+        # node dropped the tx. Drop the reservation only on a clear reject.
+        old_nonce = self._last_nonce.get(addr)
+        self._reserve_nonce(addr, nonce)
+        try:
+            resp = self._rpc(
+                self._stub.PushTransaction,
+                qsc_pb2.PushTransactionReq(transaction_signed=tx.pbdata))
+        except grpc.RpcError:
+            # The node may have accepted the tx before the reply was lost.
+            if self._tx_known(txhash, wait=1.0):
+                return txhash
+            raise
+        code = qsc_pb2.PushTransactionResp.ResponseCode.Name(resp.error_code)
+        if code != "SUBMITTED":
+            # A retry can replay an accepted tx; the node then answers with a
+            # duplicate / already-in-pool error. Treat that as accepted even
+            # if the index does not show the tx yet. Other errors wait briefly
+            # and check the tx hash once more before rejecting.
+            desc = str(getattr(resp, "error_description", "") or "").lower()
+            duplicate = any(word in desc for word in (
+                "already", "duplicate", "in pool", "known"))
+            if duplicate or self._tx_known(txhash, wait=1.0):
+                return txhash
+            self._release_nonce(addr, old_nonce)
+            raise QscRejectedError(
+                f"QSC node rejected tx: {code}: {resp.error_description}",
+                code)
+        return txhash
+
+    def _push_confirmed(self, tx: Transaction,
+                        confirmations: int | None = None) -> str:
+        """Push a tx and wait for it to confirm before the next tx.
+
+        The QSC miner cannot build a valid block while a later nonce from the
+        same key sits in its pool ahead of the earlier one, so keep one
+        unconfirmed tx per client at a time.
+        """
+        txhash = self._push(tx)
+        try:
+            self.wait_tx(txhash, confirmations=confirmations)
+        except TimeoutError:
+            # The timeout does not prove the node dropped the tx: it can
+            # still be in the pool. Keep the nonce reserved so the next tx
+            # from this key does not reuse it. Callers recover the tx by hash.
+            raise
+        return txhash
+
+    def _prepare(self, build_fn, pk: bytes, scheme: str,
+                 user_fee: int = 0):
+        """Build one unsigned tx and its signable hash for a browser wallet."""
+        if scheme not in SCHEMES:
+            raise ValueError("unsupported signature scheme: %s" % scheme)
+        info = self.node_info()
+        height = int(info.block_height) + 1
+        base_fee = int(getattr(info, "base_fee", 0) or 0)
+        address = address_from_pk(pk)
+        state = self.address_state(address)
+        nonce = max(int(state.nonce), self._last_nonce.get(bytes(address), 0)) + 1
+        chain_id = self.chain_id()
+        fee = int(user_fee)
+        sig_len = SCHEMES[scheme].SIGNATURE_SIZE
+        tx = None
+        for _ in range(4):
+            tx = build_fn(_PubKey(pk), fee)
+            pb = tx.pbdata
+            pb.nonce = nonce
+            tx.signature_scheme = (scheme_id(scheme)
+                                   if height >= scheme_tag_activation_height()
+                                   else 0)
+            pb.version = tx_version_at(height)
+            # Size the fee with a placeholder signature of the real length.
+            pb.signature = b"\x00" * sig_len
+            tx = _fresh_tx(tx)
+            needed = base_fee * int(tx.size)
+            if fee >= needed:
+                break
+            fee = needed
+        tx.pbdata.signature = b""
+        tx = _fresh_tx(tx)
+        return tx, tx.get_signable_hash(chain_id)
+
+    @staticmethod
+    def _request(tx, signable) -> dict:
+        return {
+            "tx": base64.b64encode(
+                tx.pbdata.SerializeToString()).decode("ascii"),
+            "hash": signable.hex(),
+            "nonce": int(tx.nonce),
+            "fee": int(tx.fee),
+            "size": int(tx.size),
+        }
+
+    def prepare_create_lock(self, pk: bytes, scheme: str, beneficiary: bytes,
+                            amount: int, unlock_height: int,
+                            refund_height: int, secret_hash: bytes,
+                            fee: int = 0) -> dict:
+        tx, signable = self._prepare(
+            lambda k, f: _build_create(k, beneficiary, amount, unlock_height,
+                                       refund_height, secret_hash, f),
+            pk, scheme, fee)
+        return self._request(tx, signable)
+
+    def prepare_claim_lock(self, pk: bytes, scheme: str, lock_id_hex: str,
+                           record_b64: str, secret: bytes,
+                           fee: int = 0) -> dict:
+        record = qsc_pb2.TimelockRecord()
+        record.ParseFromString(base64.b64decode(record_b64))
+        lock_id = bytes.fromhex(lock_id_hex)
+        tx, signable = self._prepare(
+            lambda k, f: _build_claim(k, lock_id, record, secret, f),
+            pk, scheme, fee)
+        return self._request(tx, signable)
+
+    def prepare_refund_lock(self, pk: bytes, scheme: str, lock_id_hex: str,
+                            record_b64: str, fee: int = 0) -> dict:
+        record = qsc_pb2.TimelockRecord()
+        record.ParseFromString(base64.b64decode(record_b64))
+        lock_id = bytes.fromhex(lock_id_hex)
+        tx, signable = self._prepare(
+            lambda k, f: _build_refund(k, lock_id, record, f),
+            pk, scheme, fee)
+        return self._request(tx, signable)
+
+    def submit_signed(self, tx_b64: str, signature_hex: str,
+                      confirmations: int | None = None
+                      ) -> tuple[str, Transaction]:
+        """Attach a browser signature to a prepared tx, push and confirm it."""
+        with self._tx_lock:
+            pb = qsc_pb2.Transaction()
+            pb.ParseFromString(base64.b64decode(tx_b64))
+            tx = Transaction.from_pbdata(pb)
+            pb.signature = bytes.fromhex(signature_hex)
+            tx = _fresh_tx(tx)
+            pb.transaction_hash = tx.generate_txhash(self.chain_id())
+            tx = _fresh_tx(tx)
+            txhash = bytes(tx.txhash).hex()
+            if self._tx_known(txhash):
+                # An earlier attempt already delivered this tx. Wait for it
+                # instead of pushing a second copy.
+                self._reserve_nonce(bytes(tx.addr_from), int(tx.pbdata.nonce))
+                self.wait_tx(txhash, confirmations=confirmations)
+                return txhash, tx
+            txhash = self._push_confirmed(tx, confirmations=confirmations)
+            return txhash, tx
+
+    def find_create_lock_tx(self, sender: bytes, beneficiary: bytes,
+                            amount: int, secret_hash: bytes
+                            ) -> tuple[str, str] | None:
+        """Find a create_timelock tx of this sender in the node index.
+
+        Returns (lock_id_hex, record_b64) or None. Used to recover a QSC lock
+        that landed on chain after its reply was lost.
+        """
+        try:
+            for item in self._address_txs(bytes(sender)):
+                tx = Transaction.from_pbdata(item.tx)
+                if getattr(tx, "type", None) != "create_timelock":
+                    continue
+                if bytes(tx.beneficiary) != bytes(beneficiary):
+                    continue
+                if int(tx.amount) != int(amount):
+                    continue
+                if bytes(tx.secret_hash) != bytes(secret_hash):
+                    continue
+                if len(bytes(tx.txhash)) != 32:
+                    tx.pbdata.transaction_hash = tx.generate_txhash()
+                return self.lock_record_from_tx(tx)
+        except Exception:
+            return None
+        return None
+
+    def lock_record_from_tx(self, tx) -> tuple[str, str]:
+        """Build the lock id and serialized record for a confirmed create tx."""
+        escrow_height = (pos.KECCAK512_ACTIVATION_HEIGHT
+                         if int(tx.version) >= 2 else None)
+        escrow = timelock.escrow_address(bytes(tx.txhash), height=escrow_height)
+        if len(escrow) != 64:
+            raise RuntimeError(
+                "QSC_node timelock.escrow_address() returned %d bytes; "
+                "expected a 64-byte address. Update QSC_node." % len(escrow))
+        record = qsc_pb2.TimelockRecord(
+            timelock=bytes(tx.txhash), sender=tx.addr_from,
+            beneficiary=bytes(tx.beneficiary), escrow=bytes(escrow),
+            amount=int(tx.amount), unlock_height=int(tx.unlock_height),
+            refund_height=int(tx.refund_height),
+            secret_hash=bytes(tx.secret_hash))
+        return bytes(tx.txhash).hex(), base64.b64encode(
+            record.SerializeToString(deterministic=True)).decode("ascii")
+
+    def _finalize(self, build_fn, key: KeyPair, user_fee: int = 0) -> Transaction:
+        info = self.node_info()
+        height = int(info.block_height) + 1
+        base_fee = int(getattr(info, "base_fee", 0) or 0)
+        state = self.address_state(key.address)
+        address = bytes(key.address)
+        # The node's address state changes only after a tx is mined. Count our
+        # own pushed txs so a second tx (e.g. lock then gas top-up) gets the
+        # next nonce instead of colliding with the first.
+        nonce = max(int(state.nonce), self._last_nonce.get(address, 0)) + 1
+        chain_id = self.chain_id()
+        fee = int(user_fee)
+        tx = None
+        for _ in range(4):
+            tx = build_fn(fee)
+            tx.pbdata.nonce = nonce
+            tx = sign_tx(tx, key, height, chain_id)
+            needed = base_fee * int(tx.size)
+            if fee >= needed:
+                return tx
+            fee = needed
+        return tx
+
+    def create_lock(self, key: KeyPair, beneficiary: bytes, amount: int,
+                    unlock_height: int, refund_height: int, secret_hash: bytes,
+                    fee: int = 0) -> tuple[str, str]:
+        """Create a timelock. Returns (lock_txhash_hex, record_b64)."""
+        with self._tx_lock:
+            tx = self._finalize(
+                lambda f: _build_create(key, beneficiary, amount, unlock_height,
+                                        refund_height, secret_hash, f),
+                key, fee)
+            # The escrow must be a normal 64-byte account address at every height.
+            escrow_height = (pos.KECCAK512_ACTIVATION_HEIGHT
+                             if int(tx.version) >= 2 else None)
+            escrow = timelock.escrow_address(bytes(tx.txhash),
+                                             height=escrow_height)
+            if len(escrow) != 64:
+                raise RuntimeError(
+                    "QSC_node timelock.escrow_address() returned %d bytes; "
+                    "expected a 64-byte address. Update QSC_node." % len(escrow))
+            lock_id = self._push_confirmed(tx)
+            record = qsc_pb2.TimelockRecord(
+                timelock=bytes(tx.txhash), sender=tx.addr_from,
+                beneficiary=bytes(tx.beneficiary), escrow=bytes(escrow),
+                amount=int(tx.amount), unlock_height=int(tx.unlock_height),
+                refund_height=int(tx.refund_height),
+                secret_hash=bytes(tx.secret_hash))
+            return lock_id, base64.b64encode(
+                record.SerializeToString(deterministic=True)).decode("ascii")
+
+    def claim_lock(self, key: KeyPair, lock_id_hex: str, record_b64: str,
+                   secret: bytes, fee: int = 0) -> str:
+        with self._tx_lock:
+            record = qsc_pb2.TimelockRecord()
+            record.ParseFromString(base64.b64decode(record_b64))
+            lock_id = bytes.fromhex(lock_id_hex)
+            tx = self._finalize(
+                lambda f: _build_claim(key, lock_id, record, secret, f),
+                key, fee)
+            return self._push_confirmed(tx)
+
+    def refund_lock(self, key: KeyPair, lock_id_hex: str, record_b64: str,
+                    fee: int = 0) -> str:
+        with self._tx_lock:
+            record = qsc_pb2.TimelockRecord()
+            record.ParseFromString(base64.b64decode(record_b64))
+            lock_id = bytes.fromhex(lock_id_hex)
+            tx = self._finalize(
+                lambda f: _build_refund(key, lock_id, record, f),
+                key, fee)
+            return self._push_confirmed(tx)
+
+    def transfer(self, key: KeyPair, to_address: bytes, amount: int,
+                 fee: int = 0) -> str:
+        with self._tx_lock:
+            tx = self._finalize(
+                lambda f: _build_transfer(key, to_address, amount, f),
+                key, fee)
+            return self._push_confirmed(tx)
+
+    # ---- reads ------------------------------------------------------
+    def get_transaction(self, txhash_hex: str):
+        return self._rpc(
+            self._stub.GetTransaction,
+            qsc_pb2.GetTransactionReq(tx_hash=bytes.fromhex(txhash_hex)))
+
+    def wait_tx(self, txhash_hex: str, timeout: float = 900.0,
+                poll: float = 1.0,
+                confirmations: int | None = None) -> int:
+        need = self.confirmations if confirmations is None \
+            else int(confirmations)
+        deadline = time.time() + timeout
+        while True:
+            resp = self.get_transaction(txhash_hex)
+            if resp.confirmations >= max(1, need):
+                return int(resp.block_number)
+            if time.time() >= deadline:
+                raise TimeoutError(f"QSC tx {txhash_hex} not confirmed in {timeout}s")
+            time.sleep(poll)
+
+    def _address_txs(self, address: bytes, stop_height: int | None = None,
+                     per_page: int = 100):
+        """Yield address transactions until the creation height or the end.
+
+        Pages are newest first. Do not stop at a fixed page count: a busy
+        address can push a claim or refund to a later page.
+        """
+        page = 1
+        while True:
+            resp = self._rpc(
+                self._stub.GetTransactionsByAddress,
+                qsc_pb2.GetTransactionsByAddressReq(
+                    address=bytes(address), item_per_page=per_page,
+                    page_number=page))
+            detail = list(resp.transactions_detail)
+            if not detail:
+                return
+            for item in detail:
+                if stop_height is not None and \
+                        int(item.block_number) < int(stop_height):
+                    return
+                yield item
+            if len(detail) < per_page:
+                return
+            page += 1
+
+    def _find_timelock_spend(self, lock_id: bytes, sender: bytes,
+                             beneficiary: bytes, creation_height: int = 0):
+        """Find a claim (under the beneficiary) or refund (under the sender).
+
+        The node indexes timelock spends by address, so this needs no block
+        scan and does not use the rate-limited block endpoints.
+        """
+        stop = int(creation_height) or None
+        bad_index = False
+        for address in (beneficiary, sender):
+            try:
+                for item in self._address_txs(address, stop_height=stop):
+                    tx = Transaction.from_pbdata(item.tx)
+                    kind = getattr(tx, "type", None)
+                    if kind == "claim_timelock" and \
+                            bytes(tx.timelock_id) == lock_id:
+                        return QscLockInfo("claimed", int(item.block_number),
+                                           bytes(tx.secret).hex(),
+                                           _tx_hash_hex(item.tx, tx))
+                    if kind == "refund_timelock" and \
+                            bytes(tx.timelock_id) == lock_id:
+                        return QscLockInfo("refunded", int(item.block_number),
+                                           None, _tx_hash_hex(item.tx, tx))
+            except Exception:
+                # One address index can miss a tx entry. Check the other
+                # address, then scan blocks below.
+                bad_index = True
+                continue
+        if bad_index and creation_height:
+            return self._scan_spend(lock_id, int(creation_height))
+        return None
+
+    def _scan_spend(self, lock_id: bytes, creation_height: int):
+        """Find a claim or refund of a lock by scanning blocks."""
+        start = max(1, int(creation_height))
+        tip = self.height()
+        for number in range(start, tip + 1):
+            block = self._rpc(
+                self._stub.GetBlockByNumber,
+                qsc_pb2.GetBlockByNumberReq(block_number=number)).block
+            for pbtx in block.transactions:
+                tx = Transaction.from_pbdata(pbtx)
+                kind = getattr(tx, "type", None)
+                if kind == "claim_timelock" and \
+                        bytes(tx.timelock_id) == lock_id:
+                    return QscLockInfo("claimed", number,
+                                       bytes(tx.secret).hex(),
+                                       _tx_hash_hex(pbtx, tx))
+                if kind == "refund_timelock" and \
+                        bytes(tx.timelock_id) == lock_id:
+                    return QscLockInfo("refunded", number, None,
+                                       _tx_hash_hex(pbtx, tx))
+        return None
+
+    def lock_status(self, lock_id_hex: str, from_height: int | None = None,
+                    record_b64: str | None = None) -> QscLockInfo:
+        """Return the lock status and, for a claim, the revealed secret.
+
+        With the lock record (the normal case) this uses the node's address
+        transaction index. Without it, blocks are scanned from the creation
+        block, once per lock, with the scan position cached between calls.
+        The public block endpoints are rate-limited, so avoid that path.
+        """
+        key = lock_id_hex.lower()
+        cached = self._status_cache.get(key)
+        if cached is not None:
+            return cached
+        lock_id = bytes.fromhex(lock_id_hex)
+        create = self.get_transaction(lock_id_hex)
+        if int(create.confirmations) == 0:
+            return QscLockInfo("pending", 0)
+        record = self._records.get(key)
+        if record is None and record_b64:
+            record = decode_lock_record(record_b64)
+            self._records[key] = record
+        if record is not None:
+            info = self._find_timelock_spend(
+                lock_id, bytes(record.sender), bytes(record.beneficiary),
+                int(create.block_number))
+            if info is not None:
+                self._status_cache[key] = info
+                return info
+            return QscLockInfo("open", int(create.block_number))
+        # A claim or refund can only land at or after the creation block.
+        start = max(int(create.block_number), int(from_height or 0))
+        if start <= 0:
+            start = 1
+        start = max(start, self._scan_next.get(key, start))
+        tip = self.height()
+        for number in range(start, tip + 1):
+            block = self._rpc(
+                self._stub.GetBlockByNumber,
+                qsc_pb2.GetBlockByNumberReq(block_number=number)).block
+            for pbtx in block.transactions:
+                tx = Transaction.from_pbdata(pbtx)
+                if getattr(tx, "type", None) == "claim_timelock" and \
+                        bytes(tx.timelock_id) == lock_id:
+                    info = QscLockInfo("claimed", number,
+                                       bytes(tx.secret).hex(),
+                                       _tx_hash_hex(pbtx, tx))
+                    self._status_cache[key] = info
+                    return info
+                if getattr(tx, "type", None) == "refund_timelock" and \
+                        bytes(tx.timelock_id) == lock_id:
+                    info = QscLockInfo("refunded", number, None,
+                                       _tx_hash_hex(pbtx, tx))
+                    self._status_cache[key] = info
+                    return info
+        self._scan_next[key] = tip + 1
+        return QscLockInfo("open", int(create.block_number))
+
+
+def decode_lock_record(record_b64: str) -> qsc_pb2.TimelockRecord:
+    record = qsc_pb2.TimelockRecord()
+    record.ParseFromString(base64.b64decode(record_b64))
+    return record
+
+
+def qsc_address(text: str) -> bytes:
+    return address_from_string(text)
+
+
+def qsc_address_text(address: bytes) -> str:
+    return address_to_string(address)

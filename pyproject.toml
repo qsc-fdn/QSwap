@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qsc-swap"
+version = "0.1.0"
+description = "Atomic QSC <-> ETH swap MVP (native QSC timelock + HTLCv3 on Ethereum)"
+requires-python = ">=3.10"
+dependencies = [
+    "qsc",  # install from a QSC_node checkout: pip install -e ../QSC_node
+    "grpcio",
+    "protobuf",
+    "requests",
+    "eth-account",
+    "eth-abi",
+    "eth-utils",
+    "pycryptodome",
+    "flask",
+    "gunicorn",
+]
+
+[project.scripts]
+qsc-swap = "qsc_swap.cli:main"
+qsc-swap-web = "qsc_swap.webapp:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

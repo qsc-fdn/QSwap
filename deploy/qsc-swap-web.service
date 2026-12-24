@@ -1,0 +1,22 @@
+[Unit]
+Description=QSwap web app (QSC <-> ETH atomic swap)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qsc-swap
+Group=qsc-swap
+WorkingDirectory=/opt/qsc-swap
+EnvironmentFile=/etc/qsc-swap/web.env
+# Keep one worker: the app runs a maker worker thread and keeps state in memory.
+ExecStart=/opt/qsc-swap/.venv/bin/gunicorn --workers 1 --threads 8 --timeout 600 --bind 127.0.0.1:8090 "qsc_swap.webapp:create_app_from_env()"
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/qsc-swap
+
+[Install]
+WantedBy=multi-user.target

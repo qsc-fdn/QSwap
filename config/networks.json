@@ -1,0 +1,95 @@
+{
+  "devnet": {
+    "eth_chain_id": 11155111,
+    "eth_rpc": "http://127.0.0.1:8546",
+    "eth_htlc": "0xCD5Aa74452cC29e73C6e52591b3b54D775C683e4",
+    "eth_confirmations": 1,
+    "eth_tokens": {
+      "USDC": {
+        "address": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
+        "decimals": 6,
+        "min_amount": "0.1",
+        "label": "USDC"
+      },
+      "USDT": {
+        "address": "0x027847Dc41C7a3198a28B9c7B27B5a0BC5bD23A0",
+        "decimals": 6,
+        "min_amount": "0.1",
+        "label": "USDT (test)"
+      }
+    },
+    "qsc_node": "127.0.0.1:19319",
+    "qsc_block_interval": 1,
+    "qsc_keccak512_height": 3200,
+    "qsc_confirmations": 1,
+    "min_eth_wei": "100000000000000",
+    "min_qsc_shor": "100000000",
+    "t1_seconds": 60,
+    "t2_seconds": 30,
+    "qsc_confirm_margin_blocks": 0,
+    "gas_topup_shor": "1000000000"
+  },
+  "sepolia": {
+    "eth_chain_id": 11155111,
+    "eth_rpc": "https://ethereum-sepolia-rpc.publicnode.com",
+    "eth_htlc": "0xCD5Aa74452cC29e73C6e52591b3b54D775C683e4",
+    "eth_confirmations": 6,
+    "eth_tokens": {
+      "USDC": {
+        "address": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
+        "decimals": 6,
+        "min_amount": "0.1",
+        "label": "USDC"
+      },
+      "USDT": {
+        "address": "0x027847Dc41C7a3198a28B9c7B27B5a0BC5bD23A0",
+        "decimals": 6,
+        "min_amount": "0.1",
+        "label": "USDT (test)"
+      }
+    },
+    "qsc_node": "qsc-node.example.com:19009",
+    "qsc_block_interval": 60,
+    "qsc_keccak512_height": 3200,
+    "qsc_confirmations": 3,
+    "min_eth_wei": "1000000000000000",
+    "min_qsc_shor": "1000000000",
+    "t1_seconds": 7200,
+    "t2_seconds": 3600,
+    "qsc_confirm_margin_blocks": 12,
+    "gas_topup_shor": "10000000000"
+  },
+  "mainnet": {
+    "eth_chain_id": 1,
+    "eth_rpc": "https://ethereum-rpc.publicnode.com",
+    "eth_htlc": "",
+    "eth_htlc_adapter": "garden",
+    "eth_confirmations": 32,
+    "eth_tokens": {
+      "USDC": {
+        "address": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+        "decimals": 6,
+        "min_amount": "0.1",
+        "label": "USDC",
+        "htlc": "0x5fA58e4E89c85B8d678Ade970bD6afD4311aF17E"
+      },
+      "USDT": {
+        "address": "0xdAC17F958D2ee523a2206206994597C13D831ec7",
+        "decimals": 6,
+        "min_amount": "0.1",
+        "label": "USDT",
+        "htlc": "0xCF5E5e28848cFe779f7Fb711C57857Cb3b144A19"
+      }
+    },
+    "qsc_node": "qsc-node.example.com:19009",
+    "qsc_block_interval": 60,
+    "qsc_keccak512_height": 3200,
+    "qsc_confirmations": 5,
+    "min_eth_wei": "1000000000000000",
+    "min_qsc_shor": "1000000000",
+    "t1_seconds": 7200,
+    "t2_seconds": 3600,
+    "qsc_confirm_margin_blocks": 12,
+    "gas_topup_shor": "10000000000"
+  }
+}
