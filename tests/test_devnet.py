@@ -16,7 +16,6 @@ import pytest
 from eth_account import Account
 
 from qsc_swap.crypto import eth_hashlock, qsc_secret_hash, qsc_to_shor
-from qsc_swap.eth_side import MAX_TOKEN_APPROVAL
 from qsc_swap.swap import SwapError
 from qsc_swap.webapp import create_app
 
@@ -84,10 +83,10 @@ def test_direction_a_happy_path_on_devnet(dev, tmp_path):
                                dev.maker_qsc.address.hex(),
                                eth_token=token.address)
     assert dev.eth.get_swap(rec.hash_eth_hex).status == "open"
-    # lockToken spends from the large allowance, so it stays near the max.
+    # Exact-amount approval: lockToken consumes it all, allowance back to 0.
     assert dev.eth.token_allowance(
         token.address, dev.taker_eth.address,
-        dev.eth.contract) > MAX_TOKEN_APPROVAL // 2
+        dev.eth.contract) == 0
 
     mrec = maker.maker_lock_qsc(**dn.order_from_record(rec))
     # The devnet taker already holds QSC and base_fee is small, so the maker
@@ -158,8 +157,8 @@ def test_direction_b_happy_path_on_devnet(dev, tmp_path):
     assert before["maker_token"] - after["maker_token"] == USDT_AMOUNT
 
 
-def test_approve_once_skips_second_approval(dev, tmp_path):
-    """A fresh token wallet approves once; the next swap sends only the lock."""
+def test_exact_approval_each_lock(dev, tmp_path):
+    """Each token lock approves exactly its amount; no allowance remains."""
     taker, maker = dev.engines(tmp_path)
     token = dev.token_by_symbol("USDC")
     acct = Account.create()
@@ -177,11 +176,10 @@ def test_approve_once_skips_second_approval(dev, tmp_path):
                                 eth_token=token.address)
     n1 = int(dev.eth.rpc("eth_getTransactionCount",
                          [acct.address, "pending"]), 16)
-    # approve(address, max) then lockToken
+    # approve(address, exact amount) then lockToken
     assert n1 - n0 == 2
     assert dev.eth.token_allowance(token.address, acct.address,
-                                   dev.eth.contract) == \
-        MAX_TOKEN_APPROVAL - USDC_AMOUNT
+                                   dev.eth.contract) == 0
     # Finish the first swap so its lock is settled before the second one.
     mrec = maker.maker_lock_qsc(**dn.order_from_record(rec1))
     dev.wait_qsc_height(mrec.qsc_unlock_height)
@@ -195,11 +193,10 @@ def test_approve_once_skips_second_approval(dev, tmp_path):
                                 eth_token=token.address)
     n2 = int(dev.eth.rpc("eth_getTransactionCount",
                          [acct.address, "pending"]), 16)
-    # The large allowance already exists: only the lock transaction.
-    assert n2 - n1 == 1
+    # No standing allowance: approve + lock again.
+    assert n2 - n1 == 2
     assert dev.eth.token_allowance(token.address, acct.address,
-                                   dev.eth.contract) == \
-        MAX_TOKEN_APPROVAL - 2 * USDC_AMOUNT
+                                   dev.eth.contract) == 0
     mrec2 = maker.maker_lock_qsc(**dn.order_from_record(rec2))
     dev.wait_qsc_height(mrec2.qsc_unlock_height)
     rec2 = taker.store.load(rec2.id)
@@ -352,7 +349,7 @@ def test_eth_htlc_contract_rules_on_devnet(dev):
                              [acct.address, "pending"]), 16)
 
     # Lock 1: wrong secret and early refund fail, then the right secret
-    # claims it. The allowance is one large approve.
+    # claims it. The approval is exactly the lock amount.
     secret1 = os.urandom(32)
     hash1 = eth_hashlock(secret1).hex()
     timeout1 = int(time.time()) + 40
@@ -362,7 +359,7 @@ def test_eth_htlc_contract_rules_on_devnet(dev):
                              [acct.address, "pending"]), 16)
     assert nonce1 - nonce0 == 2            # approve + lock
     assert dev.eth.token_allowance(token.address, acct.address,
-                                   dev.eth.contract) > MAX_TOKEN_APPROVAL // 2
+                                   dev.eth.contract) == 0
     assert dev.eth.token_balance(token.address, acct.address) == \
         before - 10_000_000
     with pytest.raises(Exception):
@@ -381,7 +378,7 @@ def test_eth_htlc_contract_rules_on_devnet(dev):
         dev.eth.refund(acct, hash1)
     assert dev.eth.token_balance(token.address, acct.address) == before
 
-    # Lock 2: uses the existing allowance (one tx), then times out. A late
+    # Lock 2: approves exactly again, then times out. A late
     # claim fails and the sender refunds it.
     secret2 = os.urandom(32)
     hash2 = eth_hashlock(secret2).hex()
@@ -392,7 +389,7 @@ def test_eth_htlc_contract_rules_on_devnet(dev):
                        5_000_000, timeout2)
     nonce2 = int(dev.eth.rpc("eth_getTransactionCount",
                              [acct.address, "pending"]), 16)
-    assert nonce2 - nonce_pre2 == 1        # no second approve
+    assert nonce2 - nonce_pre2 == 2        # approve + lock
     dev.wait_eth_deadline(timeout2)
     with pytest.raises(Exception):
         dev.eth.claim(acct, hash2, secret2.hex())

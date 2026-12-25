@@ -5,7 +5,9 @@ Adapters are injected so tests can use in-memory fakes.
 """
 from __future__ import annotations
 
+import threading
 import time
+from contextlib import contextmanager
 from decimal import Decimal
 
 from eth_utils import to_checksum_address
@@ -37,6 +39,20 @@ class SwapEngine:
         self.qsc_key = qsc_key
         self.eth_key = eth_key
         self.clock = clock
+        # One accept at a time per hashlock, so a concurrent double-accept
+        # or retry cannot create a second maker lock. Different swaps still
+        # accept in parallel. (In-process only; the store/on-chain checks
+        # below cover sequential retries and restarts.)
+        self._accept_guard = threading.Lock()
+        self._accept_locks: dict[str, threading.Lock] = {}
+
+    @contextmanager
+    def _accept_lock(self, hash_eth_hex: str):
+        key = str(hash_eth_hex).lower()
+        with self._accept_guard:
+            lock = self._accept_locks.setdefault(key, threading.Lock())
+        with lock:
+            yield
 
     def _asset(self, token) -> tuple[str, str, int, int]:
         try:
@@ -101,20 +117,54 @@ class SwapEngine:
                 "price %s does not match the quoted price %s"
                 % (rate, want))
 
-    def _verify_qsc_lock(self, record_b64: str, expected_sender: str,
-                         expected_beneficiary: str, amount: int,
-                         secret_hash: bytes | None = None) -> None:
-        lock = decode_lock_record(record_b64)
-        if bytes(lock.sender).hex() != expected_sender:
+    def _verify_qsc_lock(self, qsc_lock_tx: str, record_b64: str | None,
+                         expected_sender: str, expected_beneficiary: str,
+                         amount: int,
+                         secret_hash: bytes | None = None) -> str:
+        """Verify a QSC lock against the on-chain create tx; return its record.
+
+        ``record_b64`` is only a hint from the counterparty and is never
+        trusted: the create_timelock tx is fetched from the QSC node by id
+        and sender/beneficiary/amount/secret_hash/heights and the derived
+        escrow are checked on that. Fails closed when the tx cannot be
+        fetched or is not a confirmed create_timelock. The returned
+        canonical record_b64 (built from the on-chain tx) is what callers
+        must store and claim/refund with.
+        """
+        fetch = getattr(self.qsc, "fetch_create_lock", None)
+        if fetch is None:
+            raise SwapError(
+                "QSC adapter cannot fetch the on-chain create tx; "
+                "refusing to trust the supplied lock record")
+        try:
+            found = fetch(qsc_lock_tx)
+        except Exception as exc:
+            raise SwapError(
+                f"QSC lock create tx could not be fetched: {exc}")
+        if found is None:
+            raise SwapError(
+                "QSC lock create tx not found or not confirmed on chain")
+        canonical_b64 = found.record_b64
+        try:
+            lock = decode_lock_record(canonical_b64)
+        except Exception:
+            raise SwapError("QSC lock create tx could not be parsed")
+        if bytes(lock.timelock).hex() != str(qsc_lock_tx).lower():
+            raise SwapError("QSC lock id does not match the create tx")
+        if bytes(lock.sender).hex() != str(expected_sender).lower():
             raise SwapError("QSC lock sender mismatch")
-        if bytes(lock.beneficiary).hex() != expected_beneficiary:
+        if bytes(lock.beneficiary).hex() != str(expected_beneficiary).lower():
             raise SwapError("QSC lock beneficiary mismatch")
         if int(lock.amount) != int(amount):
             raise SwapError("QSC lock amount mismatch")
-        if secret_hash is not None and bytes(lock.secret_hash) != bytes(secret_hash):
+        if secret_hash is not None and \
+                bytes(lock.secret_hash) != bytes(secret_hash):
             raise SwapError("QSC lock secret_hash mismatch")
+        if len(bytes(lock.escrow)) != 64 or not any(bytes(lock.escrow)):
+            raise SwapError("QSC lock escrow is invalid")
         if int(lock.refund_height) <= int(lock.unlock_height):
             raise SwapError("QSC lock window is invalid")
+        return canonical_b64
 
     def _accept_qsc_heights(self, record: SwapRecord, lock) -> None:
         """The maker may move the QSC window forward, never back.
@@ -135,6 +185,59 @@ class SwapEngine:
             record.qsc_unlock_height = unlock
             record.qsc_refund_height = refund
             record.note("QSC lock window moved forward")
+
+    # ---- maker accept idempotency -----------------------------------
+    def _load_existing(self, hash_eth_hex: str) -> SwapRecord | None:
+        """The stored record for this hashlock, or None.
+
+        An unreadable record fails closed: proceeding could overwrite it
+        (destroying a secret in a shared store) or double-lock.
+        """
+        try:
+            return self.store.load(hash_eth_hex)
+        except FileNotFoundError:
+            return None
+        except Exception as exc:
+            raise SwapError(
+                f"existing swap record is unreadable ({exc}); "
+                "refusing to accept again")
+
+    def _check_existing_matches(self, record: SwapRecord, direction: str,
+                                hash_qsc_hex: str, taker_eth: str,
+                                taker_qsc: str, amount_eth_wei: int,
+                                amount_qsc_shor: int,
+                                eth_token: str | None = None) -> None:
+        """Reject a re-accept that does not describe the stored swap."""
+        if record.role != "responder" or record.direction != direction:
+            raise SwapError(
+                "a swap record already exists for this hashlock; "
+                "refusing to overwrite it")
+        if (record.hash_qsc_hex.lower() != str(hash_qsc_hex).lower()
+                or record.taker_eth.lower() != str(taker_eth).lower()
+                or record.taker_qsc.lower() != str(taker_qsc).lower()
+                or record.maker_eth.lower() != self.eth_key.address.lower()
+                or record.maker_qsc.lower()
+                != self.qsc_key.address.hex().lower()
+                or int(record.amount_eth_wei) != int(amount_eth_wei)
+                or int(record.amount_qsc_shor) != int(amount_qsc_shor)
+                or (eth_token is not None
+                    and record.eth_token.lower() != eth_token.lower())):
+            raise SwapError(
+                "swap already accepted with different terms; "
+                "refusing to lock again")
+
+    def _find_qsc_lock(self, sender_hex: str, beneficiary_hex: str,
+                       amount: int, hash_qsc_hex: str):
+        """Recover an existing QSC create lock, or None if there is none."""
+        finder = getattr(self.qsc, "find_create_lock_tx", None)
+        if finder is None:
+            return None
+        try:
+            return finder(bytes.fromhex(sender_hex),
+                          bytes.fromhex(beneficiary_hex), int(amount),
+                          bytes.fromhex(hash_qsc_hex))
+        except Exception:
+            return None
 
     # ---- direction A: ETH -> QSC, taker (secret holder) -------------
     def taker_lock_eth(self, amount_eth_wei: int, amount_qsc_shor: int,
@@ -350,9 +453,12 @@ class SwapEngine:
 
     def taker_claim_qsc(self, record: SwapRecord, qsc_lock_tx: str,
                         qsc_record_b64: str) -> SwapRecord:
-        self._verify_qsc_lock(qsc_record_b64, record.maker_qsc,
-                              record.taker_qsc, record.amount_qsc_shor,
-                              bytes.fromhex(record.hash_qsc_hex))
+        # Verify on chain before revealing the secret in a claim tx; the
+        # supplied blob is only a hint, the canonical record is used below.
+        qsc_record_b64 = self._verify_qsc_lock(
+            qsc_lock_tx, qsc_record_b64, record.maker_qsc,
+            record.taker_qsc, record.amount_qsc_shor,
+            bytes.fromhex(record.hash_qsc_hex))
         if record.qsc_claim_tx:
             raise SwapError("QSC is already claimed")
         lock = decode_lock_record(qsc_record_b64)
@@ -430,11 +536,84 @@ class SwapEngine:
             return needed
         return max(0, needed - balance)
 
+    def _maker_qsc_topup(self, record: SwapRecord) -> SwapRecord:
+        """Send the taker claim-fee top-up once; retry-safe."""
+        if record.gas_topup_tx or record.gas_topup_skipped:
+            return record
+        if record.status in ("complete", "refunded", "failed"):
+            return record
+        topup_amount = self.qsc_claim_topup(record.taker_qsc)
+        if topup_amount <= 0:
+            record.gas_topup_skipped = True
+            record.note("taker has enough QSC for the claim fee")
+            self.store.save(record)
+            return record
+        try:
+            topup = self.qsc.transfer(
+                self.qsc_key, bytes.fromhex(record.taker_qsc), topup_amount)
+        except Exception as exc:
+            # The lock is on chain; the worker retries the top-up while the
+            # claim window is open.
+            record.note(f"qsc gas top-up pending: {exc}")
+            self.store.save(record)
+            return record
+        record.gas_topup_tx = topup
+        record.note("qsc gas top-up sent")
+        self.store.save(record)
+        return record
+
     def maker_lock_qsc(self, hash_eth_hex: str, hash_qsc_hex: str,
                        taker_eth: str, taker_qsc: str, amount_eth_wei: int,
                        amount_qsc_shor: int, unlock_height: int,
                        refund_height: int, trusted_hash_link: bool = False,
                        expected_rate=None, eth_lock_tx: str | None = None) -> SwapRecord:
+        """Accept direction A idempotently: never lock QSC twice.
+
+        A retry/double-accept for the same hashlock returns the existing
+        record (recovering the lock from chain after a lost reply) instead
+        of creating a second lock the same secret could also claim.
+        """
+        with self._accept_lock(hash_eth_hex):
+            return self._maker_lock_qsc(
+                hash_eth_hex, hash_qsc_hex, taker_eth, taker_qsc,
+                amount_eth_wei, amount_qsc_shor, unlock_height,
+                refund_height, trusted_hash_link, expected_rate, eth_lock_tx)
+
+    def _maker_lock_qsc(self, hash_eth_hex, hash_qsc_hex, taker_eth,
+                        taker_qsc, amount_eth_wei, amount_qsc_shor,
+                        unlock_height, refund_height, trusted_hash_link,
+                        expected_rate, eth_lock_tx) -> SwapRecord:
+        existing = self._load_existing(hash_eth_hex)
+        if existing is not None:
+            self._check_existing_matches(
+                existing, "eth_to_qsc", hash_qsc_hex, taker_eth, taker_qsc,
+                amount_eth_wei, amount_qsc_shor)
+            if existing.qsc_lock_tx:
+                return self._maker_qsc_topup(existing)
+            found = self._find_qsc_lock(
+                existing.maker_qsc, taker_qsc, amount_qsc_shor, hash_qsc_hex)
+            if found is not None:
+                lock_id, hint_b64 = found
+                canonical = self._verify_qsc_lock(
+                    lock_id, hint_b64, existing.maker_qsc, taker_qsc,
+                    amount_qsc_shor, bytes.fromhex(hash_qsc_hex))
+                lock = decode_lock_record(canonical)
+                existing.qsc_lock_tx = lock_id
+                existing.qsc_lock_record_b64 = canonical
+                existing.qsc_unlock_height = int(lock.unlock_height)
+                existing.qsc_refund_height = int(lock.refund_height)
+                existing.qsc_lock_unconfirmed = False
+                existing.note("qsc lock found on chain")
+                self.store.save(existing)
+                return self._maker_qsc_topup(existing)
+            if existing.qsc_lock_unconfirmed:
+                # A previous submission may still land; locking again could
+                # double-lock. The worker keeps recovering via the finder.
+                raise SwapError(
+                    "previous QSC lock submission is unconfirmed and no "
+                    "lock was found on chain yet; refusing to lock again")
+            # Record saved but never submitted (crash before create_lock)
+            # and no lock on chain: fall through and lock, reusing it.
         swap = self.eth.get_swap(hash_eth_hex)
         token = _norm_token(swap.token)
         symbol, _label, decimals, _min = self._asset(token)
@@ -451,6 +630,36 @@ class SwapEngine:
             raise SwapError("ETH swap amount mismatch")
         if int(self.clock()) >= int(swap.timeout):
             raise SwapError("ETH lock already timed out")
+        if existing is None:
+            # No stored record (e.g. store lost after locking): recover an
+            # existing maker lock for this hashlock instead of re-locking.
+            found = self._find_qsc_lock(
+                self.qsc_key.address.hex(), taker_qsc, amount_qsc_shor,
+                hash_qsc_hex)
+            if found is not None:
+                lock_id, hint_b64 = found
+                canonical = self._verify_qsc_lock(
+                    lock_id, hint_b64, self.qsc_key.address.hex(), taker_qsc,
+                    amount_qsc_shor, bytes.fromhex(hash_qsc_hex))
+                lock = decode_lock_record(canonical)
+                record = SwapRecord(
+                    id=hash_eth_hex, direction="eth_to_qsc", role="responder",
+                    secret_hex="", hash_eth_hex=hash_eth_hex,
+                    hash_qsc_hex=hash_qsc_hex,
+                    amount_eth_wei=int(amount_eth_wei),
+                    amount_qsc_shor=int(amount_qsc_shor), taker_eth=taker_eth,
+                    maker_eth=self.eth_key.address, taker_qsc=taker_qsc,
+                    maker_qsc=self.qsc_key.address.hex(),
+                    qsc_unlock_height=int(lock.unlock_height),
+                    qsc_refund_height=int(lock.refund_height),
+                    eth_timeout=int(swap.timeout), eth_token=token,
+                    eth_asset=symbol, eth_decimals=decimals)
+                record.eth_lock_tx = eth_lock_tx
+                record.qsc_lock_tx = lock_id
+                record.qsc_lock_record_b64 = canonical
+                record.note("qsc lock found on chain")
+                self.store.save(record)
+                return self._maker_qsc_topup(record)
         self._verify_hash_link(hash_eth_hex, hash_qsc_hex, trusted_hash_link)
         self._check_rate(amount_eth_wei, amount_qsc_shor, decimals,
                          expected_rate)
@@ -474,18 +683,29 @@ class SwapEngine:
         if int(swap.timeout) - int(self.clock()) < need_seconds:
             raise SwapError(
                 "ETH lock expires too soon to lock QSC safely")
-        record = SwapRecord(
-            id=hash_eth_hex, direction="eth_to_qsc", role="responder",
-            secret_hex="", hash_eth_hex=hash_eth_hex,
-            hash_qsc_hex=hash_qsc_hex, amount_eth_wei=int(amount_eth_wei),
-            amount_qsc_shor=int(amount_qsc_shor), taker_eth=taker_eth,
-            maker_eth=self.eth_key.address, taker_qsc=taker_qsc,
-            maker_qsc=self.qsc_key.address.hex(),
-            qsc_unlock_height=int(unlock_height),
-            qsc_refund_height=int(refund_height),
-            eth_timeout=int(swap.timeout), eth_token=token,
-            eth_asset=symbol, eth_decimals=decimals)
-        record.eth_lock_tx = eth_lock_tx
+        if existing is not None:
+            record = existing
+            record.qsc_unlock_height = int(unlock_height)
+            record.qsc_refund_height = int(refund_height)
+            record.eth_timeout = int(swap.timeout)
+            record.eth_token = token
+            record.eth_asset = symbol
+            record.eth_decimals = decimals
+            if eth_lock_tx:
+                record.eth_lock_tx = eth_lock_tx
+        else:
+            record = SwapRecord(
+                id=hash_eth_hex, direction="eth_to_qsc", role="responder",
+                secret_hex="", hash_eth_hex=hash_eth_hex,
+                hash_qsc_hex=hash_qsc_hex, amount_eth_wei=int(amount_eth_wei),
+                amount_qsc_shor=int(amount_qsc_shor), taker_eth=taker_eth,
+                maker_eth=self.eth_key.address, taker_qsc=taker_qsc,
+                maker_qsc=self.qsc_key.address.hex(),
+                qsc_unlock_height=int(unlock_height),
+                qsc_refund_height=int(refund_height),
+                eth_timeout=int(swap.timeout), eth_token=token,
+                eth_asset=symbol, eth_decimals=decimals)
+            record.eth_lock_tx = eth_lock_tx
         self.store.save(record)
         try:
             lock_id, record_b64 = self.qsc.create_lock(
@@ -499,33 +719,18 @@ class SwapEngine:
         except Exception as exc:
             # Timeout or transport error: the node may have accepted the
             # lock before the reply was lost. Keep the record as unconfirmed
-            # so the worker can find the lock with find_create_lock_tx.
+            # so the worker/retry can find the lock with find_create_lock_tx
+            # instead of locking a second time.
+            record.qsc_lock_unconfirmed = True
             record.note(f"qsc lock submission unconfirmed: {exc}")
             self.store.save(record)
             raise
         record.qsc_lock_tx = lock_id
         record.qsc_lock_record_b64 = record_b64
+        record.qsc_lock_unconfirmed = False
         record.note("qsc locked")
         self.store.save(record)
-        topup_amount = self.qsc_claim_topup(taker_qsc)
-        if topup_amount <= 0:
-            record.gas_topup_skipped = True
-            record.note("taker has enough QSC for the claim fee")
-            self.store.save(record)
-            return record
-        try:
-            topup = self.qsc.transfer(self.qsc_key, bytes.fromhex(taker_qsc),
-                                      topup_amount)
-        except Exception as exc:
-            # The lock is on chain; the worker retries the top-up while the
-            # claim window is open.
-            record.note(f"qsc gas top-up pending: {exc}")
-            self.store.save(record)
-            return record
-        record.gas_topup_tx = topup
-        record.note("qsc gas top-up sent")
-        self.store.save(record)
-        return record
+        return self._maker_qsc_topup(record)
 
     def maker_settle_a(self, record: SwapRecord) -> SwapRecord:
         if not record.qsc_lock_tx:
@@ -665,9 +870,9 @@ class SwapEngine:
     def taker_mark_qsc_lock(self, record: SwapRecord, tx_hash: str,
                             record_b64: str) -> SwapRecord:
         """Record a QSC lock sent by the taker's browser wallet."""
-        self._verify_qsc_lock(record_b64, record.taker_qsc, record.maker_qsc,
-                              record.amount_qsc_shor,
-                              bytes.fromhex(record.hash_qsc_hex))
+        record_b64 = self._verify_qsc_lock(
+            tx_hash, record_b64, record.taker_qsc, record.maker_qsc,
+            record.amount_qsc_shor, bytes.fromhex(record.hash_qsc_hex))
         lock = decode_lock_record(record_b64)
         if int(lock.unlock_height) != int(record.qsc_unlock_height) or \
                 int(lock.refund_height) != int(record.qsc_refund_height):
@@ -685,9 +890,10 @@ class SwapEngine:
                                 taker_scheme: str, secret_hex: str | None = None
                                 ) -> dict:
         """Unsigned claim request for the taker's QSC browser wallet."""
-        self._verify_qsc_lock(qsc_record_b64, record.maker_qsc,
-                              record.taker_qsc, record.amount_qsc_shor,
-                              bytes.fromhex(record.hash_qsc_hex))
+        qsc_record_b64 = self._verify_qsc_lock(
+            qsc_lock_tx, qsc_record_b64, record.maker_qsc,
+            record.taker_qsc, record.amount_qsc_shor,
+            bytes.fromhex(record.hash_qsc_hex))
         if record.qsc_claim_tx:
             raise SwapError("QSC is already claimed")
         lock = decode_lock_record(qsc_record_b64)
@@ -811,19 +1017,105 @@ class SwapEngine:
                        qsc_record_b64: str, t2_seconds: int | None = None,
                        eth_token=None, trusted_hash_link: bool = False,
                        expected_rate=None) -> SwapRecord:
+        """Accept direction B idempotently: never lock the ETH leg twice.
+
+        A retry/double-accept for the same hashlock returns the existing
+        record (recovering the lock from chain after a lost reply) instead
+        of submitting a second lock.
+        """
+        with self._accept_lock(hash_eth_hex):
+            return self._maker_lock_eth(
+                hash_eth_hex, hash_qsc_hex, taker_eth, taker_qsc,
+                amount_eth_wei, amount_qsc_shor, qsc_lock_tx, qsc_record_b64,
+                t2_seconds, eth_token, trusted_hash_link, expected_rate)
+
+    def _maker_lock_eth(self, hash_eth_hex, hash_qsc_hex, taker_eth,
+                        taker_qsc, amount_eth_wei, amount_qsc_shor,
+                        qsc_lock_tx, qsc_record_b64, t2_seconds, eth_token,
+                        trusted_hash_link, expected_rate) -> SwapRecord:
         token = _norm_token(eth_token)
+        existing = self._load_existing(hash_eth_hex)
+        if existing is not None:
+            self._check_existing_matches(
+                existing, "qsc_to_eth", hash_qsc_hex, taker_eth, taker_qsc,
+                amount_eth_wei, amount_qsc_shor, eth_token=token)
+            if existing.qsc_lock_tx and \
+                    existing.qsc_lock_tx.lower() != str(qsc_lock_tx).lower():
+                raise SwapError(
+                    "swap already accepted against a different QSC lock; "
+                    "refusing to lock again")
+            if existing.eth_lock_tx and not existing.eth_lock_raw:
+                return existing
         symbol, _label, decimals, _min = self._asset(token)
         self._check_amounts(amount_eth_wei, amount_qsc_shor, token)
+        # Verify the taker's QSC lock on chain before locking stablecoins;
+        # the supplied blob is only a hint, store the canonical record.
+        qsc_record_b64 = self._verify_qsc_lock(
+            qsc_lock_tx, qsc_record_b64, taker_qsc,
+            self.qsc_key.address.hex(), amount_qsc_shor,
+            bytes.fromhex(hash_qsc_hex))
+        lock = decode_lock_record(qsc_record_b64)
+        # An ETH lock for this hashlock may already exist (lost reply,
+        # double-accept, lost store). Recover it; never lock twice.
+        swap = self.eth.get_swap(hash_eth_hex)
+        if swap.status == "none" and existing is not None \
+                and existing.eth_lock_raw:
+            # A signed lock tx was sent but is not visible yet. Re-broadcast
+            # the same raw tx (idempotent) and look again before deciding.
+            resend = getattr(self.eth, "resend_raw", None)
+            if resend is not None:
+                try:
+                    resend(existing.eth_lock_raw)
+                except Exception:
+                    pass
+                swap = self.eth.get_swap(hash_eth_hex)
+        if swap.status != "none":
+            if (swap.initiator.lower() != self.eth_key.address.lower()
+                    or swap.recipient.lower() != taker_eth.lower()
+                    or swap.token.lower() != token.lower()
+                    or int(swap.amount) != int(amount_eth_wei)):
+                raise SwapError(
+                    "an ETH lock already exists for this hashlock with "
+                    "different terms; refusing to lock again")
+            record = existing or SwapRecord(
+                id=hash_eth_hex, direction="qsc_to_eth", role="responder",
+                secret_hex="", hash_eth_hex=hash_eth_hex,
+                hash_qsc_hex=hash_qsc_hex,
+                amount_eth_wei=int(amount_eth_wei),
+                amount_qsc_shor=int(amount_qsc_shor), taker_eth=taker_eth,
+                maker_eth=self.eth_key.address, taker_qsc=taker_qsc,
+                maker_qsc=self.qsc_key.address.hex(),
+                qsc_unlock_height=int(lock.unlock_height),
+                qsc_refund_height=int(lock.refund_height),
+                eth_timeout=int(swap.timeout), eth_token=token,
+                eth_asset=symbol, eth_decimals=decimals)
+            record.qsc_lock_tx = qsc_lock_tx
+            record.qsc_lock_record_b64 = qsc_record_b64
+            record.qsc_unlock_height = int(lock.unlock_height)
+            record.qsc_refund_height = int(lock.refund_height)
+            record.eth_timeout = int(swap.timeout)
+            if not record.eth_lock_tx:
+                finder = getattr(self.eth, "find_lock_tx", None)
+                if finder is not None:
+                    try:
+                        record.eth_lock_tx = finder(hash_eth_hex)
+                    except Exception:
+                        record.eth_lock_tx = None
+            record.eth_lock_raw = None
+            record.note("eth lock found on chain")
+            self.store.save(record)
+            return record
+        if existing is not None and existing.eth_lock_raw:
+            raise SwapError(
+                "previous ETH lock submission is unconfirmed and no lock "
+                "was found on chain yet; refusing to lock again")
         self._verify_hash_link(hash_eth_hex, hash_qsc_hex, trusted_hash_link)
         self._check_rate(amount_eth_wei, amount_qsc_shor, decimals,
                          expected_rate)
-        self._verify_qsc_lock(qsc_record_b64, taker_qsc, self.qsc_key.address.hex(),
-                              amount_qsc_shor, bytes.fromhex(hash_qsc_hex))
         info = self.qsc.lock_status(qsc_lock_tx, from_height=1,
                                     record_b64=qsc_record_b64)
         if info.status != "open":
             raise SwapError(f"QSC lock is {info.status}, not open")
-        lock = decode_lock_record(qsc_record_b64)
         t2 = int(t2_seconds or self.cfg.t2_seconds)
         eth_timeout = int(self.clock()) + t2
         if int(lock.refund_height) <= self.qsc.height():
@@ -835,17 +1127,26 @@ class SwapEngine:
             raise SwapError(
                 "QSC refund height leaves too little time after the ETH "
                 "timeout")
-        record = SwapRecord(
-            id=hash_eth_hex, direction="qsc_to_eth", role="responder",
-            secret_hex="", hash_eth_hex=hash_eth_hex,
-            hash_qsc_hex=hash_qsc_hex, amount_eth_wei=int(amount_eth_wei),
-            amount_qsc_shor=int(amount_qsc_shor), taker_eth=taker_eth,
-            maker_eth=self.eth_key.address, taker_qsc=taker_qsc,
-            maker_qsc=self.qsc_key.address.hex(),
-            qsc_unlock_height=int(lock.unlock_height),
-            qsc_refund_height=int(lock.refund_height),
-            eth_timeout=eth_timeout, eth_token=token,
-            eth_asset=symbol, eth_decimals=decimals)
+        if existing is not None:
+            record = existing
+            record.qsc_unlock_height = int(lock.unlock_height)
+            record.qsc_refund_height = int(lock.refund_height)
+            record.eth_timeout = eth_timeout
+            record.eth_token = token
+            record.eth_asset = symbol
+            record.eth_decimals = decimals
+        else:
+            record = SwapRecord(
+                id=hash_eth_hex, direction="qsc_to_eth", role="responder",
+                secret_hex="", hash_eth_hex=hash_eth_hex,
+                hash_qsc_hex=hash_qsc_hex, amount_eth_wei=int(amount_eth_wei),
+                amount_qsc_shor=int(amount_qsc_shor), taker_eth=taker_eth,
+                maker_eth=self.eth_key.address, taker_qsc=taker_qsc,
+                maker_qsc=self.qsc_key.address.hex(),
+                qsc_unlock_height=int(lock.unlock_height),
+                qsc_refund_height=int(lock.refund_height),
+                eth_timeout=eth_timeout, eth_token=token,
+                eth_asset=symbol, eth_decimals=decimals)
         record.qsc_lock_tx = qsc_lock_tx
         record.qsc_lock_record_b64 = qsc_record_b64
         self.store.save(record)

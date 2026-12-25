@@ -23,9 +23,10 @@ GET_SWAP = "getSwap(bytes32)"
 APPROVE = "approve(address,uint256)"
 ALLOWANCE = "allowance(address,address)"
 BALANCE_OF = "balanceOf(address)"
-# One large approve covers later swaps. A nonzero allowance that is too small
-# is reset to zero first (USDT refuses a nonzero-to-nonzero approve change).
-MAX_TOKEN_APPROVAL = (1 << 256) - 1
+# Approvals are for the exact lock amount only, never unlimited: a bug or
+# compromise in the HTLC contract can then take at most one swap's tokens.
+# A nonzero allowance that is too small is reset to zero first (USDT refuses
+# a nonzero-to-nonzero approve change).
 
 GARDEN_INITIATE = "initiate(address,uint256,uint256,bytes32)"
 GARDEN_REDEEM = "redeem(bytes32,bytes)"
@@ -221,11 +222,16 @@ class EthHTLC:
         try:
             allowance = self.token_allowance(
                 token_addr, owner, self._lock_spender(token_addr))
+            approve_needed = allowance < int(amount_units)
+            reset_needed = 0 < allowance < int(amount_units)
         except Exception:
-            allowance = 0
-        if allowance < int(amount_units):
+            # No approval is sent here; assume the worst case (reset plus
+            # approve) so the bound never understates the lock cost. The
+            # lock itself fails closed if the allowance cannot be read.
+            approve_needed = reset_needed = True
+        if approve_needed:
             units += 120_000  # approve gas limit plus buffer
-            if allowance > 0:
+            if reset_needed:
                 units += 120_000  # reset to zero first (USDT rule)
         return self.fee_upper_bound(units)
 
@@ -362,20 +368,35 @@ class EthHTLC:
                             purpose="approve")
             return self._confirm(tx, "approve")
 
+    def _approval_amounts(self, token: str, owner: str, spender: str,
+                          amount_units: int) -> list[int]:
+        """Approve amounts needed before locking ``amount_units``.
+
+        Exact-amount only: [] if the existing allowance already covers the
+        lock, else [amount_units], preceded by a reset to zero when a
+        smaller nonzero allowance exists (USDT refuses a nonzero-to-nonzero
+        approve change). Fails closed: if the allowance cannot be read,
+        raise instead of approving without knowing the current allowance.
+        """
+        try:
+            allowance = self.token_allowance(token, owner, spender)
+        except Exception as exc:
+            raise RuntimeError(
+                "could not read token allowance; refusing to approve "
+                "or lock") from exc
+        if allowance >= int(amount_units):
+            return []
+        if allowance > 0:
+            return [0, int(amount_units)]
+        return [int(amount_units)]
+
     def lock_token(self, key, hashlock_hex: str, recipient: str, token: str,
                    amount_units: int, timeout_unix: int) -> str:
         token = to_checksum_address(token)
         with self._send_lock:
-            try:
-                allowance = self.token_allowance(token, key.address,
-                                                self.contract)
-            except Exception:
-                allowance = 0
-            if allowance < int(amount_units):
-                if allowance > 0:
-                    # USDT refuses a nonzero-to-nonzero approve change.
-                    self.approve(key, token, self.contract, 0)
-                self.approve(key, token, self.contract, MAX_TOKEN_APPROVAL)
+            for amount in self._approval_amounts(
+                    token, key.address, self.contract, amount_units):
+                self.approve(key, token, self.contract, amount)
             data = bytes.fromhex(lock_token_data(
                 hashlock_hex, recipient, token, int(amount_units),
                 timeout_unix).removeprefix("0x"))
@@ -428,23 +449,19 @@ class EthHTLC:
             return self._request(
                 lock_native_data(hashlock_hex, recipient, timeout_unix),
                 amount_units, from_addr=owner, gas_buffer=50_000)
+        if not owner:
+            # Without the owner the allowance cannot be checked; fail
+            # closed rather than emit a blind approval sequence.
+            raise ValueError("owner is required for a token lock request")
+        amounts = self._approval_amounts(token_addr, owner, self.contract,
+                                         amount_units)
         req = self._request(
             lock_token_data(hashlock_hex, recipient, token_addr,
                             int(amount_units), timeout_unix),
             0, from_addr=owner, gas_buffer=100_000)
         req["token"] = token_addr
-        approvals = []
-        try:
-            allowance = (self.token_allowance(token_addr, owner, self.contract)
-                         if owner else 0)
-        except Exception:
-            allowance = 0
-        if allowance < int(amount_units):
-            if allowance > 0:
-                approvals.append(self._approval_request(token_addr, 0))
-            approvals.append(
-                self._approval_request(token_addr, MAX_TOKEN_APPROVAL))
-        req["approvals"] = approvals
+        req["approvals"] = [self._approval_request(token_addr, amount)
+                            for amount in amounts]
         return req
 
     def claim_request(self, hashlock_hex: str, preimage_hex: str,
@@ -717,16 +734,14 @@ class GardenHTLC(EthHTLC):
         with self._send_lock:
             htlc = self._htlc_for(token)
             blocks = self._timelock_blocks(timeout_unix)
+            # Read the allowance before registering, so a failed read
+            # leaves no registry entry for a lock that never happened.
+            amounts = self._approval_amounts(token, key.address, htlc,
+                                             amount_units)
             self._register(hashlock_hex, token, htlc, key.address, recipient,
                            int(amount_units), blocks)
-            try:
-                allowance = self.token_allowance(token, key.address, htlc)
-            except Exception:
-                allowance = 0
-            if allowance < int(amount_units):
-                if allowance > 0:
-                    self.approve(key, token, htlc, 0)
-                self.approve(key, token, htlc, MAX_TOKEN_APPROVAL)
+            for amount in amounts:
+                self.approve(key, token, htlc, amount)
             data = bytes.fromhex(garden_initiate_data(
                 hashlock_hex, recipient, blocks,
                 int(amount_units)).removeprefix("0x"))
@@ -854,6 +869,10 @@ class GardenHTLC(EthHTLC):
         token_addr = to_checksum_address(token)
         htlc = self._htlc_for(token_addr)
         blocks = self._timelock_blocks(timeout_unix)
+        # Read the allowance before registering, so a failed read
+        # leaves no registry entry for a lock that never happened.
+        amounts = self._approval_amounts(token_addr, owner, htlc,
+                                         amount_units)
         self._register(hashlock_hex, token_addr, htlc, owner, recipient,
                        int(amount_units), blocks)
         req = self._request_to(
@@ -861,22 +880,11 @@ class GardenHTLC(EthHTLC):
                                        int(amount_units)),
             from_addr=owner, gas_buffer=120_000)
         req["token"] = token_addr
-        approvals = []
-        try:
-            allowance = self.token_allowance(token_addr, owner, htlc)
-        except Exception:
-            allowance = 0
-        if allowance < int(amount_units):
-            if allowance > 0:
-                approvals.append({
-                    "to": token_addr,
-                    "data": approve_data(htlc, 0),
-                    "value": "0", "chain_id": self.chain_id})
-            approvals.append({
-                "to": token_addr,
-                "data": approve_data(htlc, MAX_TOKEN_APPROVAL),
-                "value": "0", "chain_id": self.chain_id})
-        req["approvals"] = approvals
+        req["approvals"] = [{
+            "to": token_addr,
+            "data": approve_data(htlc, amount),
+            "value": "0", "chain_id": self.chain_id}
+            for amount in amounts]
         return req
 
     def claim_request(self, hashlock_hex: str, preimage_hex: str,

@@ -143,6 +143,19 @@ class QscLockInfo:
     tx_hash: str | None = None
 
 
+@dataclass
+class QscCreateLock:
+    """A create_timelock tx read back from the node, as a lock record.
+
+    ``record_b64`` is built locally from the on-chain tx fields (with the
+    escrow derived from the lock id), never copied from a caller-supplied
+    blob, so it is safe to store and to claim/refund with.
+    """
+    record_b64: str
+    confirmations: int
+    block_number: int
+
+
 def _tx_hash_hex(pb_tx, tx) -> str | None:
     try:
         raw = bytes(getattr(pb_tx, "transaction_hash", b"") or b"")
@@ -469,6 +482,42 @@ class QscChain:
         except Exception:
             return None
         return None
+
+    def fetch_create_lock(self, lock_id_hex: str) -> QscCreateLock | None:
+        """Fetch and parse the on-chain create_timelock tx for a lock id.
+
+        Returns None (fail closed) when the tx is unknown, still
+        unconfirmed, is not a create_timelock, or its stored hash does not
+        match the requested id. Callers must verify the returned record
+        fields against the agreed swap instead of trusting a record blob
+        supplied by the counterparty.
+        """
+        try:
+            lock_id = bytes.fromhex(str(lock_id_hex).strip().lower())
+        except (ValueError, TypeError):
+            return None
+        if len(lock_id) not in (32, 64):
+            return None
+        resp = self.get_transaction(lock_id.hex())
+        confirmations = int(getattr(resp, "confirmations", 0) or 0)
+        if confirmations < 1:
+            return None
+        pb_tx = getattr(resp, "tx", None)
+        if pb_tx is None or not bytes(getattr(pb_tx, "transaction_hash",
+                                              b"") or b""):
+            return None
+        tx = Transaction.from_pbdata(pb_tx)
+        if getattr(tx, "type", None) != "create_timelock":
+            return None
+        if bytes(tx.txhash) != lock_id:
+            return None
+        found_id, record_b64 = self.lock_record_from_tx(tx)
+        if found_id != lock_id.hex():
+            return None
+        return QscCreateLock(record_b64=record_b64,
+                             confirmations=confirmations,
+                             block_number=int(
+                                 getattr(resp, "block_number", 0) or 0))
 
     def lock_record_from_tx(self, tx) -> tuple[str, str]:
         """Build the lock id and serialized record for a confirmed create tx."""

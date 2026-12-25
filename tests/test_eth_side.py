@@ -7,7 +7,7 @@ from qsc_swap.crypto import generate_secret, eth_hashlock
 from qsc_swap.eth_side import (
     ALLOWANCE, APPROVE, BALANCE_OF, CLAIM, GARDEN_INITIATE, GARDEN_ORDERS,
     GARDEN_REDEEM, GARDEN_REDEEMED_TOPIC, GARDEN_REFUND, GARDEN_REFUNDED_TOPIC,
-    GET_SWAP, LOCK_NATIVE, LOCK_TOKEN, MAX_TOKEN_APPROVAL, REFUND,
+    GET_SWAP, LOCK_NATIVE, LOCK_TOKEN, REFUND,
     SETTLEMENT_GAS_BUFFER, EthHTLC, EthTxError, GardenHTLC, approve_data,
     build_eth_htlc, garden_order_id, selector)
 
@@ -24,6 +24,7 @@ class FakeRpc(EthHTLC):
         self.calls = []
         self.swap_tuple = None
         self.allowance = 0
+        self.allowance_error = False
         self.balance = 0
 
     def rpc(self, method, params):
@@ -39,6 +40,8 @@ class FakeRpc(EthHTLC):
         if method == "eth_call":
             data = params[0].get("data", "")
             if data.startswith("0x" + selector(ALLOWANCE).hex()):
+                if self.allowance_error:
+                    raise RuntimeError("allowance read failed")
                 return "0x" + encode(["uint256"], [self.allowance]).hex()
             if data.startswith("0x" + selector(BALANCE_OF).hex()):
                 return "0x" + encode(["uint256"], [self.balance]).hex()
@@ -58,6 +61,24 @@ def _signed_sent(rpc, fn):
     raw = [p[0] for m, p in rpc.calls
            if m == "eth_sendRawTransaction"][-1]
     return raw
+
+
+UNLIMITED_APPROVAL = (1 << 256) - 1
+
+
+def _approve_amounts(rpc, token):
+    """Amounts of every approve tx sent to ``token``, in order."""
+    amounts = []
+    for method, params in rpc.calls:
+        if method != "eth_estimateGas":
+            continue
+        call = params[0]
+        if call["to"].lower() != token.lower():
+            continue
+        data = bytes.fromhex(call["data"].removeprefix("0x"))
+        assert data[:4] == selector(APPROVE)
+        amounts.append(decode(["address", "uint256"], data[4:])[1])
+    return amounts
 
 
 def test_lock_native_encodes_and_signs():
@@ -108,7 +129,9 @@ def test_lock_token_approves_then_locks():
     assert approve_raw[:4] == selector(APPROVE)
     spender, amount = decode(["address", "uint256"], approve_raw[4:])
     assert spender.lower() == rpc.contract.lower()
-    assert amount == MAX_TOKEN_APPROVAL
+    # Exact-amount approval for this lock only, never unlimited.
+    assert amount == 25_000_000
+    assert amount != UNLIMITED_APPROVAL
     assert lock_call["to"].lower() == rpc.contract.lower()
     lock_raw = bytes.fromhex(lock_call["data"].removeprefix("0x"))
     assert lock_raw[:4] == selector(LOCK_TOKEN)
@@ -134,7 +157,8 @@ def test_lock_token_resets_nonzero_allowance_for_usdt():
     amounts = [decode(["address", "uint256"],
                       bytes.fromhex(c["data"].removeprefix("0x"))[4:])[1]
                for c in approves]
-    assert amounts == [0, MAX_TOKEN_APPROVAL]
+    assert amounts == [0, 10_000_000]
+    assert UNLIMITED_APPROVAL not in amounts
 
 
 def test_lock_request_for_token_has_approval_steps():
@@ -150,14 +174,18 @@ def test_lock_request_for_token_has_approval_steps():
     assert len(req["approvals"]) == 1
     assert req["approvals"][0]["to"].lower() == token
     assert req["approvals"][0]["data"] == approve_data(
-        rpc.contract, MAX_TOKEN_APPROVAL)
+        rpc.contract, 10_000_000)
+    assert req["approvals"][0]["data"] != approve_data(
+        rpc.contract, UNLIMITED_APPROVAL)
     assert req["gas_limit"] == str(0x10000 + 100_000)
     rpc.allowance = 3
     req = rpc.lock_request(h, "0x" + "2" * 40, 10_000_000, 1900000000,
                            token=token, owner=owner)
     assert len(req["approvals"]) == 2
     assert req["approvals"][0]["data"] == approve_data(rpc.contract, 0)
-    # A previous large approve is enough: no approve tx this time.
+    assert req["approvals"][1]["data"] == approve_data(
+        rpc.contract, 10_000_000)
+    # An existing allowance covering the lock needs no approve tx.
     rpc.allowance = 10_000_000
     req = rpc.lock_request(h, "0x" + "2" * 40, 10_000_000, 1900000000,
                            token=token, owner=owner)
@@ -174,6 +202,41 @@ def test_lock_token_skips_approval_when_allowance_is_enough():
     estimates = [p[0] for m, p in rpc.calls if m == "eth_estimateGas"]
     assert len(estimates) == 1
     assert estimates[0]["to"].lower() == rpc.contract.lower()
+
+
+def test_allowance_read_failure_fails_closed():
+    """An unreadable allowance must not fall back to any approval."""
+    key = Account.from_key(b"\x46" * 32)
+    token = "0x" + "6" * 40
+    rpc = FakeRpc()
+    rpc.allowance_error = True
+    with pytest.raises(RuntimeError, match="allowance"):
+        rpc.lock_token(key, "0x" + "ab" * 32, "0x" + "2" * 40, token,
+                       10_000_000, 1900000000)
+    # Nothing was approved or locked.
+    assert _approve_amounts(rpc, token) == []
+    assert not [1 for m, _p in rpc.calls
+                if m == "eth_sendRawTransaction"]
+    with pytest.raises(RuntimeError, match="allowance"):
+        rpc.lock_request("0x" + "ab" * 32, "0x" + "2" * 40, 10_000_000,
+                         1900000000, token=token, owner=key.address)
+    # Without an owner the allowance cannot be checked at all.
+    with pytest.raises(ValueError, match="owner"):
+        FakeRpc().lock_request("0x" + "ab" * 32, "0x" + "2" * 40,
+                               10_000_000, 1900000000, token=token)
+
+
+def test_lock_fee_bound_assumes_worst_case_on_allowance_failure():
+    token = "0x" + "6" * 40
+    owner = "0x" + "7" * 40
+    rpc = FakeRpc()
+    rpc.allowance = 0
+    approve_only = rpc.lock_fee_upper_bound(token, owner, 10_000_000)
+    rpc.allowance = 7  # reset to zero, then approve
+    reset_and_approve = rpc.lock_fee_upper_bound(token, owner, 10_000_000)
+    rpc.allowance_error = True
+    unreadable = rpc.lock_fee_upper_bound(token, owner, 10_000_000)
+    assert unreadable == reset_and_approve > approve_only
 
 
 def test_claim_request_sets_settlement_gas_limit():
@@ -268,6 +331,7 @@ class FakeGardenRpc(GardenHTLC):
         self.logs = []
         self.refund_logs = []
         self.allowance = 0
+        self.allowance_error = False
         self.block = 100
         self.block_ts = 1900000000
         self.full_block = None
@@ -299,6 +363,8 @@ class FakeGardenRpc(GardenHTLC):
         if method == "eth_call":
             data = params[0].get("data", "")
             if data.startswith("0x" + selector(ALLOWANCE).hex()):
+                if self.allowance_error:
+                    raise RuntimeError("allowance read failed")
                 return "0x" + encode(
                     ["uint256"], [self.allowance]).hex()
             if data.startswith("0x" + selector(GARDEN_ORDERS).hex()):
@@ -338,8 +404,9 @@ def test_garden_lock_request_approves_and_registers(tmp_path):
     assert req["token"].lower() == GTOKEN.lower()
     assert len(req["approvals"]) == 1
     assert req["approvals"][0]["to"].lower() == GTOKEN.lower()
-    assert req["approvals"][0]["data"] == approve_data(
-        GHTLC, MAX_TOKEN_APPROVAL)
+    assert req["approvals"][0]["data"] == approve_data(GHTLC, 10_000_000)
+    assert req["approvals"][0]["data"] != approve_data(
+        GHTLC, UNLIMITED_APPROVAL)
     init = bytes.fromhex(req["data"].removeprefix("0x"))
     assert init[:4] == selector(GARDEN_INITIATE)
     redeemer, blocks, amount, secret_hash = decode(
@@ -353,11 +420,54 @@ def test_garden_lock_request_approves_and_registers(tmp_path):
                            rpc.block_ts + 7200, token=GTOKEN, owner=GOWNER)
     assert len(req["approvals"]) == 2
     assert req["approvals"][0]["data"] == approve_data(GHTLC, 0)
-    assert req["approvals"][1]["data"] == approve_data(
-        GHTLC, MAX_TOKEN_APPROVAL)
+    assert req["approvals"][1]["data"] == approve_data(GHTLC, 10_000_000)
     reloaded = GardenHTLC("http://fake", 1, {GTOKEN: GHTLC}, 1,
                           registry_path=tmp_path / "eth_orders.json")
     assert reloaded._entry(h)["order_id"] == entry["order_id"]
+
+
+def test_garden_lock_token_approves_exact_amount():
+    key = Account.from_key(b"\x47" * 32)
+    rpc = FakeGardenRpc()
+    rpc.allowance = 5  # too small and nonzero: reset, then exact approve
+    secret = generate_secret()
+    h = eth_hashlock(secret).hex()
+    rpc.lock_token(key, h, GREDEEMER, GTOKEN, 10_000_000,
+                   rpc.block_ts + 7200)
+    amounts = _approve_amounts(rpc, GTOKEN)
+    assert amounts == [0, 10_000_000]
+    assert UNLIMITED_APPROVAL not in amounts
+    estimates = [p[0] for m, p in rpc.calls if m == "eth_estimateGas"]
+    spender = decode(
+        ["address", "uint256"],
+        bytes.fromhex(estimates[-2]["data"].removeprefix("0x"))[4:])[0]
+    assert spender.lower() == GHTLC.lower()
+    assert estimates[-1]["to"].lower() == GHTLC.lower()
+    # An allowance already covering the lock skips the approve entirely.
+    rpc = FakeGardenRpc()
+    rpc.allowance = 10_000_000
+    rpc.lock_token(key, h, GREDEEMER, GTOKEN, 10_000_000,
+                   rpc.block_ts + 7200)
+    assert _approve_amounts(rpc, GTOKEN) == []
+
+
+def test_garden_allowance_read_failure_fails_closed():
+    """An unreadable allowance approves nothing and registers no order."""
+    key = Account.from_key(b"\x48" * 32)
+    rpc = FakeGardenRpc()
+    rpc.allowance_error = True
+    h = "0x" + "ab" * 32
+    with pytest.raises(RuntimeError, match="allowance"):
+        rpc.lock_token(key, h, GREDEEMER, GTOKEN, 10_000_000,
+                       rpc.block_ts + 7200)
+    assert _approve_amounts(rpc, GTOKEN) == []
+    assert not [1 for m, _p in rpc.calls
+                if m == "eth_sendRawTransaction"]
+    assert rpc.orders == {}
+    with pytest.raises(RuntimeError, match="allowance"):
+        rpc.lock_request(h, GREDEEMER, 10_000_000, rpc.block_ts + 7200,
+                         token=GTOKEN, owner=GOWNER)
+    assert rpc.orders == {}
 
 
 def test_garden_get_swap_decodes_open_claimed_refunded():
