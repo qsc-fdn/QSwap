@@ -141,6 +141,23 @@ class QscLockInfo:
     block_number: int
     secret_hex: str | None = None
     tx_hash: str | None = None
+    # Depth of the create tx (pending/open) or of the spend tx
+    # (claimed/refunded) when known. "open" is only reported once the
+    # create tx reaches the configured confirmation depth (H1).
+    confirmations: int | None = None
+
+
+@dataclass
+class QscCreateLock:
+    """A create_timelock tx read back from the node, as a lock record.
+
+    ``record_b64`` is built locally from the on-chain tx fields (with the
+    escrow derived from the lock id), never copied from a caller-supplied
+    blob, so it is safe to store and to claim/refund with.
+    """
+    record_b64: str
+    confirmations: int
+    block_number: int
 
 
 def _tx_hash_hex(pb_tx, tx) -> str | None:
@@ -191,7 +208,10 @@ class QscChain:
         self._scan_next: dict[str, int] = {}
         self._status_cache: dict[str, QscLockInfo] = {}
         self._records: dict[str, "qsc_pb2.TimelockRecord"] = {}
-        # Serialize sends from one key so two swaps cannot take the same nonce.
+        self._cache_lock = threading.Lock()
+        # Held only while a nonce is assigned/reserved and the tx is
+        # pushed, never across the confirmation wait (H4), so one stuck
+        # tx does not block settlements for other swaps from this key.
         self._tx_lock = threading.RLock()
 
     # ---- node state -------------------------------------------------
@@ -330,13 +350,20 @@ class QscChain:
 
     def _push_confirmed(self, tx: Transaction,
                         confirmations: int | None = None) -> str:
-        """Push a tx and wait for it to confirm before the next tx.
+        """Push a tx (nonce reserved under _tx_lock) and wait for depth.
 
-        The QSC miner cannot build a valid block while a later nonce from the
-        same key sits in its pool ahead of the earlier one, so keep one
-        unconfirmed tx per client at a time.
+        The wait happens outside _tx_lock (H4): txs are pushed in nonce
+        order under the lock, so the pool never sees a later nonce ahead
+        of an earlier one from this client, but a slow confirmation does
+        not block other swaps' settlements.
         """
-        txhash = self._push(tx)
+        with self._tx_lock:
+            txhash = self._push(tx)
+        return self._wait_pushed(txhash, confirmations=confirmations)
+
+    def _wait_pushed(self, txhash: str,
+                     confirmations: int | None = None) -> str:
+        """Wait for a pushed tx to confirm; never holds _tx_lock (H4)."""
         try:
             self.wait_tx(txhash, confirmations=confirmations)
         except TimeoutError:
@@ -425,24 +452,28 @@ class QscChain:
     def submit_signed(self, tx_b64: str, signature_hex: str,
                       confirmations: int | None = None
                       ) -> tuple[str, Transaction]:
-        """Attach a browser signature to a prepared tx, push and confirm it."""
+        """Attach a browser signature to a prepared tx, push and confirm it.
+
+        Only the known-check/nonce-reserve/push runs under _tx_lock; the
+        confirmation wait is outside it (H4).
+        """
+        pb = qsc_pb2.Transaction()
+        pb.ParseFromString(base64.b64decode(tx_b64))
+        tx = Transaction.from_pbdata(pb)
+        pb.signature = bytes.fromhex(signature_hex)
+        tx = _fresh_tx(tx)
+        pb.transaction_hash = tx.generate_txhash(self.chain_id())
+        tx = _fresh_tx(tx)
+        txhash = bytes(tx.txhash).hex()
         with self._tx_lock:
-            pb = qsc_pb2.Transaction()
-            pb.ParseFromString(base64.b64decode(tx_b64))
-            tx = Transaction.from_pbdata(pb)
-            pb.signature = bytes.fromhex(signature_hex)
-            tx = _fresh_tx(tx)
-            pb.transaction_hash = tx.generate_txhash(self.chain_id())
-            tx = _fresh_tx(tx)
-            txhash = bytes(tx.txhash).hex()
             if self._tx_known(txhash):
                 # An earlier attempt already delivered this tx. Wait for it
                 # instead of pushing a second copy.
                 self._reserve_nonce(bytes(tx.addr_from), int(tx.pbdata.nonce))
-                self.wait_tx(txhash, confirmations=confirmations)
-                return txhash, tx
-            txhash = self._push_confirmed(tx, confirmations=confirmations)
-            return txhash, tx
+            else:
+                txhash = self._push(tx)
+        self._wait_pushed(txhash, confirmations=confirmations)
+        return txhash, tx
 
     def find_create_lock_tx(self, sender: bytes, beneficiary: bytes,
                             amount: int, secret_hash: bytes
@@ -469,6 +500,44 @@ class QscChain:
         except Exception:
             return None
         return None
+
+    def fetch_create_lock(self, lock_id_hex: str) -> QscCreateLock | None:
+        """Fetch and parse the on-chain create_timelock tx for a lock id.
+
+        Returns None (fail closed) when the tx is unknown, shallower than
+        the configured confirmation depth, is not a create_timelock, or
+        its stored hash does not match the requested id. Callers must verify the returned record
+        fields against the agreed swap instead of trusting a record blob
+        supplied by the counterparty.
+        """
+        try:
+            lock_id = bytes.fromhex(str(lock_id_hex).strip().lower())
+        except (ValueError, TypeError):
+            return None
+        if len(lock_id) not in (32, 64):
+            return None
+        resp = self.get_transaction(lock_id.hex())
+        confirmations = int(getattr(resp, "confirmations", 0) or 0)
+        if confirmations < max(1, int(self.confirmations)):
+            # Counterparty lock not deep enough yet (H1): callers must
+            # wait, not lock a counterleg or reveal a secret against it.
+            return None
+        pb_tx = getattr(resp, "tx", None)
+        if pb_tx is None or not bytes(getattr(pb_tx, "transaction_hash",
+                                              b"") or b""):
+            return None
+        tx = Transaction.from_pbdata(pb_tx)
+        if getattr(tx, "type", None) != "create_timelock":
+            return None
+        if bytes(tx.txhash) != lock_id:
+            return None
+        found_id, record_b64 = self.lock_record_from_tx(tx)
+        if found_id != lock_id.hex():
+            return None
+        return QscCreateLock(record_b64=record_b64,
+                             confirmations=confirmations,
+                             block_number=int(
+                                 getattr(resp, "block_number", 0) or 0))
 
     def lock_record_from_tx(self, tx) -> tuple[str, str]:
         """Build the lock id and serialized record for a confirmed create tx."""
@@ -511,16 +580,31 @@ class QscChain:
             fee = needed
         return tx
 
+    def _finalize_push(self, build_fn, key: KeyPair, user_fee: int = 0,
+                       check=None):
+        """Assign a nonce, sign and push atomically; return (tx, txhash).
+
+        _finalize reads the reserved-nonce table, so it must run under
+        _tx_lock together with _push (which reserves the nonce) or two
+        concurrent swaps could take the same nonce. The confirmation wait
+        is the caller's job, outside the lock (H4).
+        """
+        with self._tx_lock:
+            tx = self._finalize(build_fn, key, user_fee)
+            if check is not None:
+                check(tx)
+            txhash = self._push(tx)
+        return tx, txhash
+
     def create_lock(self, key: KeyPair, beneficiary: bytes, amount: int,
                     unlock_height: int, refund_height: int, secret_hash: bytes,
                     fee: int = 0) -> tuple[str, str]:
         """Create a timelock. Returns (lock_txhash_hex, record_b64)."""
-        with self._tx_lock:
-            tx = self._finalize(
-                lambda f: _build_create(key, beneficiary, amount, unlock_height,
-                                        refund_height, secret_hash, f),
-                key, fee)
-            # The escrow must be a normal 64-byte account address at every height.
+        escrow_box = {}
+
+        def check_escrow(tx):
+            # The escrow must be a normal 64-byte account address at every
+            # height; check before pushing so a bad lock is never sent.
             escrow_height = (pos.KECCAK512_ACTIVATION_HEIGHT
                              if int(tx.version) >= 2 else None)
             escrow = timelock.escrow_address(bytes(tx.txhash),
@@ -529,45 +613,46 @@ class QscChain:
                 raise RuntimeError(
                     "QSC_node timelock.escrow_address() returned %d bytes; "
                     "expected a 64-byte address. Update QSC_node." % len(escrow))
-            lock_id = self._push_confirmed(tx)
-            record = qsc_pb2.TimelockRecord(
-                timelock=bytes(tx.txhash), sender=tx.addr_from,
-                beneficiary=bytes(tx.beneficiary), escrow=bytes(escrow),
-                amount=int(tx.amount), unlock_height=int(tx.unlock_height),
-                refund_height=int(tx.refund_height),
-                secret_hash=bytes(tx.secret_hash))
-            return lock_id, base64.b64encode(
-                record.SerializeToString(deterministic=True)).decode("ascii")
+            escrow_box["escrow"] = escrow
+
+        tx, lock_id = self._finalize_push(
+            lambda f: _build_create(key, beneficiary, amount, unlock_height,
+                                    refund_height, secret_hash, f),
+            key, fee, check=check_escrow)
+        self._wait_pushed(lock_id)
+        record = qsc_pb2.TimelockRecord(
+            timelock=bytes(tx.txhash), sender=tx.addr_from,
+            beneficiary=bytes(tx.beneficiary), escrow=escrow_box["escrow"],
+            amount=int(tx.amount), unlock_height=int(tx.unlock_height),
+            refund_height=int(tx.refund_height),
+            secret_hash=bytes(tx.secret_hash))
+        return lock_id, base64.b64encode(
+            record.SerializeToString(deterministic=True)).decode("ascii")
 
     def claim_lock(self, key: KeyPair, lock_id_hex: str, record_b64: str,
                    secret: bytes, fee: int = 0) -> str:
-        with self._tx_lock:
-            record = qsc_pb2.TimelockRecord()
-            record.ParseFromString(base64.b64decode(record_b64))
-            lock_id = bytes.fromhex(lock_id_hex)
-            tx = self._finalize(
-                lambda f: _build_claim(key, lock_id, record, secret, f),
-                key, fee)
-            return self._push_confirmed(tx)
+        record = qsc_pb2.TimelockRecord()
+        record.ParseFromString(base64.b64decode(record_b64))
+        lock_id = bytes.fromhex(lock_id_hex)
+        _tx, txhash = self._finalize_push(
+            lambda f: _build_claim(key, lock_id, record, secret, f),
+            key, fee)
+        return self._wait_pushed(txhash)
 
     def refund_lock(self, key: KeyPair, lock_id_hex: str, record_b64: str,
                     fee: int = 0) -> str:
-        with self._tx_lock:
-            record = qsc_pb2.TimelockRecord()
-            record.ParseFromString(base64.b64decode(record_b64))
-            lock_id = bytes.fromhex(lock_id_hex)
-            tx = self._finalize(
-                lambda f: _build_refund(key, lock_id, record, f),
-                key, fee)
-            return self._push_confirmed(tx)
+        record = qsc_pb2.TimelockRecord()
+        record.ParseFromString(base64.b64decode(record_b64))
+        lock_id = bytes.fromhex(lock_id_hex)
+        _tx, txhash = self._finalize_push(
+            lambda f: _build_refund(key, lock_id, record, f), key, fee)
+        return self._wait_pushed(txhash)
 
     def transfer(self, key: KeyPair, to_address: bytes, amount: int,
                  fee: int = 0) -> str:
-        with self._tx_lock:
-            tx = self._finalize(
-                lambda f: _build_transfer(key, to_address, amount, f),
-                key, fee)
-            return self._push_confirmed(tx)
+        _tx, txhash = self._finalize_push(
+            lambda f: _build_transfer(key, to_address, amount, f), key, fee)
+        return self._wait_pushed(txhash)
 
     # ---- reads ------------------------------------------------------
     def get_transaction(self, txhash_hex: str):
@@ -669,6 +754,26 @@ class QscChain:
                                        _tx_hash_hex(pbtx, tx))
         return None
 
+    def _terminal(self, key: str, info: QscLockInfo) -> QscLockInfo:
+        """Report a claimed/refunded spend with its confirmation depth.
+
+        The status is reported immediately (settlement must not wait: the
+        secret is already revealed), but it is only cached once the spend
+        reaches the configured depth, so a reorg before then is seen on
+        the next poll instead of a stale terminal status being served
+        forever.
+        """
+        try:
+            tip = self.height()
+            info.confirmations = max(0, tip - int(info.block_number) + 1)
+        except Exception:
+            info.confirmations = None
+        if info.confirmations is not None and \
+                info.confirmations >= max(1, int(self.confirmations)):
+            with self._cache_lock:
+                self._status_cache[key] = info
+        return info
+
     def lock_status(self, lock_id_hex: str, from_height: int | None = None,
                     record_b64: str | None = None) -> QscLockInfo:
         """Return the lock status and, for a claim, the revealed secret.
@@ -677,32 +782,42 @@ class QscChain:
         transaction index. Without it, blocks are scanned from the creation
         block, once per lock, with the scan position cached between calls.
         The public block endpoints are rate-limited, so avoid that path.
+
+        "open" requires the create tx to have reached the configured
+        confirmation depth; shallower is "pending" (H1), so no caller
+        locks a counterleg or reveals a secret against a reorg-able lock.
         """
         key = lock_id_hex.lower()
-        cached = self._status_cache.get(key)
+        with self._cache_lock:
+            cached = self._status_cache.get(key)
         if cached is not None:
             return cached
         lock_id = bytes.fromhex(lock_id_hex)
         create = self.get_transaction(lock_id_hex)
-        if int(create.confirmations) == 0:
-            return QscLockInfo("pending", 0)
-        record = self._records.get(key)
+        create_depth = int(getattr(create, "confirmations", 0) or 0)
+        if create_depth < max(1, int(self.confirmations)):
+            return QscLockInfo("pending", int(create.block_number or 0),
+                               confirmations=create_depth)
+        with self._cache_lock:
+            record = self._records.get(key)
         if record is None and record_b64:
             record = decode_lock_record(record_b64)
-            self._records[key] = record
+            with self._cache_lock:
+                self._records[key] = record
         if record is not None:
             info = self._find_timelock_spend(
                 lock_id, bytes(record.sender), bytes(record.beneficiary),
                 int(create.block_number))
             if info is not None:
-                self._status_cache[key] = info
-                return info
-            return QscLockInfo("open", int(create.block_number))
+                return self._terminal(key, info)
+            return QscLockInfo("open", int(create.block_number),
+                               confirmations=create_depth)
         # A claim or refund can only land at or after the creation block.
         start = max(int(create.block_number), int(from_height or 0))
         if start <= 0:
             start = 1
-        start = max(start, self._scan_next.get(key, start))
+        with self._cache_lock:
+            start = max(start, self._scan_next.get(key, start))
         tip = self.height()
         for number in range(start, tip + 1):
             block = self._rpc(
@@ -712,19 +827,17 @@ class QscChain:
                 tx = Transaction.from_pbdata(pbtx)
                 if getattr(tx, "type", None) == "claim_timelock" and \
                         bytes(tx.timelock_id) == lock_id:
-                    info = QscLockInfo("claimed", number,
-                                       bytes(tx.secret).hex(),
-                                       _tx_hash_hex(pbtx, tx))
-                    self._status_cache[key] = info
-                    return info
+                    return self._terminal(key, QscLockInfo(
+                        "claimed", number, bytes(tx.secret).hex(),
+                        _tx_hash_hex(pbtx, tx)))
                 if getattr(tx, "type", None) == "refund_timelock" and \
                         bytes(tx.timelock_id) == lock_id:
-                    info = QscLockInfo("refunded", number, None,
-                                       _tx_hash_hex(pbtx, tx))
-                    self._status_cache[key] = info
-                    return info
-        self._scan_next[key] = tip + 1
-        return QscLockInfo("open", int(create.block_number))
+                    return self._terminal(key, QscLockInfo(
+                        "refunded", number, None, _tx_hash_hex(pbtx, tx)))
+        with self._cache_lock:
+            self._scan_next[key] = tip + 1
+        return QscLockInfo("open", int(create.block_number),
+                           confirmations=create_depth)
 
 
 def decode_lock_record(record_b64: str) -> qsc_pb2.TimelockRecord:

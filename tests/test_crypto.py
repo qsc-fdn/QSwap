@@ -52,3 +52,38 @@ def test_timeout_plans_keep_asymmetry():
         + math.ceil(60 / cfg.qsc_block_interval)
     with pytest.raises(ValueError):
         plan_timeouts_eth_to_qsc(0, 0, cfg, t1_seconds=100, t2_seconds=100)
+
+
+def test_deadline_margins_production_and_devnet():
+    from qsc_swap.crypto import (
+        eth_claim_margin_seconds, eth_settle_margin_seconds,
+        qsc_claim_margin_blocks, qsc_reveal_eth_margin_seconds,
+        slow_qsc_block_seconds)
+    mainnet = load_config("mainnet")   # eth 32 conf, qsc 5 conf, 60s blocks
+    assert eth_claim_margin_seconds(mainnet) >= 600
+    assert qsc_claim_margin_blocks(mainnet) == 9
+    assert qsc_reveal_eth_margin_seconds(mainnet) >= 600
+    assert slow_qsc_block_seconds(mainnet) == 90.0
+    assert eth_settle_margin_seconds(mainnet) == 384
+    sepolia = load_config("sepolia")
+    assert eth_claim_margin_seconds(sepolia) == 600
+    assert qsc_claim_margin_blocks(sepolia) == 7
+    # Devnet (T1=60, T2=30, 1 confirmation, 1s blocks) must keep working:
+    # margins shrink below the claim windows instead of refusing all claims.
+    devnet = load_config("devnet")
+    assert eth_claim_margin_seconds(devnet) < devnet.t2_seconds
+    assert qsc_reveal_eth_margin_seconds(devnet) < devnet.t1_seconds
+    assert qsc_claim_margin_blocks(devnet) < 26  # devnet QSC claim window
+
+
+def test_deadline_margins_config_overrides():
+    from qsc_swap.crypto import (
+        eth_claim_margin_seconds, qsc_claim_margin_blocks,
+        slow_qsc_block_seconds)
+    cfg = load_config("sepolia")
+    cfg.eth_claim_margin_seconds = 42
+    cfg.qsc_claim_margin_blocks = 3
+    cfg.qsc_block_interval_safety_factor = 3.0
+    assert eth_claim_margin_seconds(cfg) == 42
+    assert qsc_claim_margin_blocks(cfg) == 3
+    assert slow_qsc_block_seconds(cfg) == 180.0

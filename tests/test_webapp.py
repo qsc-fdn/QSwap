@@ -234,7 +234,7 @@ def test_login_gate_protects_api(tmp_path):
         FakeQscKey(1), FakeEthKey("0x" + "a" * 40),
         FakeQscKey(2), FakeEthKey("0x" + "b" * 40),
         qsc=FakeQsc(clock=clock), eth=FakeEth(clock), start_worker=False,
-        password="correct horse")
+        password="correct horse battery")
     app.testing = True
     client = app.test_client()
     assert client.get("/api/status").status_code == 401
@@ -245,7 +245,7 @@ def test_login_gate_protects_api(tmp_path):
                        json={"password": "nope"}).status_code == 401
     assert client.get("/api/status").status_code == 401
     assert client.post("/api/login",
-                       json={"password": "correct horse"}).status_code == 200
+                       json={"password": "correct horse battery"}).status_code == 200
     res = client.get("/api/status")
     assert res.status_code == 200
     assert res.get_json()["auth"] is True
@@ -1449,7 +1449,7 @@ def test_password_login_is_rate_limited(tmp_path, monkeypatch):
         FakeQscKey(1), FakeEthKey("0x" + "a" * 40),
         FakeQscKey(2), FakeEthKey("0x" + "b" * 40),
         qsc=FakeQsc(clock=clock), eth=FakeEth(clock), start_worker=False,
-        password="correct horse")
+        password="correct horse battery")
     app.testing = True
     client = app.test_client()
     monkeypatch.setattr(webapp.time, "sleep", lambda _s: None)
@@ -1458,10 +1458,376 @@ def test_password_login_is_rate_limited(tmp_path, monkeypatch):
         res = client.post("/api/login", json={"password": "wrong"},
                           headers=headers)
         assert res.status_code == 401
-    res = client.post("/api/login", json={"password": "correct horse"},
+    res = client.post("/api/login", json={"password": "correct horse battery"},
                       headers=headers)
     assert res.status_code == 429
     other = app.test_client().post(
-        "/api/login", json={"password": "correct horse"},
+        "/api/login", json={"password": "correct horse battery"},
         headers={"X-Real-IP": "203.0.113.21"})
     assert other.status_code == 200, other.get_json()
+
+
+def test_password_session_is_read_only_and_cannot_spend_server_wallets(
+        tmp_path):
+    from qsc.crypto.slhdsa import KeyPair
+    cfg = load_config("sepolia")
+    clock = Clock(now=int(time.time()))
+    qsc = FakeQsc(clock=clock)
+    eth = FakeEth(clock)
+    _fund_taker(eth, "0x" + "a" * 40)
+    _fund_taker(eth, BROWSER)
+    _fund_pool(eth)
+    app = create_app(
+        cfg, tmp_path / "state",
+        FakeQscKey(1), FakeEthKey("0x" + "a" * 40),
+        FakeQscKey(2), FakeEthKey("0x" + "b" * 40),
+        qsc=qsc, eth=eth, start_worker=False,
+        password="correct horse battery staple")
+    app.testing = True
+    # A wallet taker creates a swap the admin may view but not touch.
+    taker = app.test_client()
+    _login_with(taker, KeyPair.generate("ml_dsa_44"))
+    res = taker.post("/api/swaps", json={
+        "direction": "eth_to_qsc", "amount": "105", "eth_asset": "USDC",
+        "taker_eth": BROWSER})
+    assert res.status_code == 200, res.get_json()
+    swap_id = res.get_json()["id"]
+
+    admin = app.test_client()
+    res = admin.post("/api/login",
+                     json={"password": "correct horse battery staple"})
+    assert res.status_code == 200, res.get_json()
+    # Legitimate admin viewing still works, for every swap.
+    body = admin.get("/api/status").get_json()
+    assert body["is_admin"] is True
+    assert body["is_maker"] is False
+    assert "maker" in body["wallets"]
+    assert [v["id"] for v in admin.get("/api/swaps").get_json()] == [swap_id]
+    view = admin.get(f"/api/swaps/{swap_id}").get_json()
+    assert view["status"] == "open"
+    assert view["mine"] is False
+
+    # Creating a swap must not fall through to the server taker wallet,
+    # in either direction, with or without a browser ETH address.
+    for payload in (
+            {"direction": "eth_to_qsc", "amount": "105",
+             "eth_asset": "USDC"},
+            {"direction": "qsc_to_eth", "amount": "1000",
+             "eth_asset": "USDC"},
+            {"direction": "eth_to_qsc", "amount": "105",
+             "eth_asset": "USDC", "taker_eth": BROWSER}):
+        res = admin.post("/api/swaps", json=payload)
+        assert res.status_code == 403, res.get_json()
+        assert "read-only" in res.get_json()["error"]
+    # Nor may it drive an existing swap or reprice the maker.
+    for action in ("accept", "claim", "refund", "settle", "cancel"):
+        res = admin.post(f"/api/swaps/{swap_id}/{action}", json={})
+        assert res.status_code == 403, (action, res.get_json())
+    res = admin.post(f"/api/swaps/{swap_id}/submitted",
+                     json={"kind": "lock_eth", "tx": "0x" + "0" * 64})
+    assert res.status_code == 403
+    assert admin.post("/api/settings",
+                      json={"min_qsc": 1000}).status_code == 403
+    assert admin.post("/api/dev/fund").status_code == 403
+
+    # Nothing was created or changed, and the wallet taker still works.
+    assert [v["id"] for v in admin.get("/api/swaps").get_json()] == [swap_id]
+    assert admin.get(f"/api/swaps/{swap_id}").get_json()["status"] == "open"
+    assert taker.post(f"/api/swaps/{swap_id}/cancel").status_code == 200
+
+
+def test_weak_or_default_password_config_fails_closed(tmp_path):
+    import pytest
+    cfg = load_config("sepolia")
+    clock = Clock(now=int(time.time()))
+    for weak in ("admin", "password", "changeme", "short", "",
+                 "change-me-to-a-long-password", "a" * 24,
+                 "adminadminadminadmin", "1234567890123456"):
+        with pytest.raises(ValueError, match="QSC_SWAP_PASSWORD"):
+            create_app(
+                cfg, tmp_path / "state",
+                FakeQscKey(1), FakeEthKey("0x" + "a" * 40),
+                FakeQscKey(2), FakeEthKey("0x" + "b" * 40),
+                qsc=FakeQsc(clock=clock), eth=FakeEth(clock),
+                start_worker=False, password=weak)
+
+
+def test_unset_password_login_fails_closed(tmp_path):
+    cfg = load_config("sepolia")
+    clock = Clock(now=int(time.time()))
+    app = create_app(
+        cfg, tmp_path / "state",
+        FakeQscKey(1), FakeEthKey("0x" + "a" * 40),
+        FakeQscKey(2), FakeEthKey("0x" + "b" * 40),
+        qsc=FakeQsc(clock=clock), eth=FakeEth(clock), start_worker=False)
+    app.testing = True
+    client = app.test_client()
+    for guess in ("admin", "correct horse battery staple", ""):
+        res = client.post("/api/login", json={"password": guess})
+        assert res.status_code == 401, res.get_json()
+    assert client.get("/api/status").status_code == 401
+    assert client.post("/api/swaps", json={
+        "direction": "eth_to_qsc", "amount": "105",
+        "eth_asset": "USDC"}).status_code == 401
+
+
+# ---- C1 / H9 / H11 guards -------------------------------------------
+# Browser-secret swaps trust an unverifiable hash link; on mainnet
+# they need an explicit operator opt-in. Every response carries
+# security headers, and mainnet refuses an insecure session cookie.
+
+def _mainnet_client(tmp_path, monkeypatch, *, allow_env=None,
+                    cookie_secure=True):
+    if allow_env is None:
+        monkeypatch.delenv("QSC_SWAP_ALLOW_TRUSTED_HASH_LINK",
+                           raising=False)
+    else:
+        monkeypatch.setenv("QSC_SWAP_ALLOW_TRUSTED_HASH_LINK", allow_env)
+    cfg = load_config("mainnet")
+    clock = Clock(now=int(time.time()))
+    qsc = FakeQsc(clock=clock)
+    eth = FakeEth(clock)
+    for tok in cfg.eth_tokens.values():
+        for owner in ("0x" + "a" * 40, BROWSER):
+            eth.token_balances[(tok.address.lower(), owner.lower())] = \
+                int(1000000 * 10 ** tok.decimals)
+        eth.token_balances[tok.address.lower()] = \
+            int(1000000 * 10 ** tok.decimals)
+    app = create_app(
+        cfg, tmp_path / "state",
+        FakeQscKey(1), FakeEthKey("0x" + "a" * 40),
+        FakeQscKey(2), FakeEthKey("0x" + "b" * 40),
+        qsc=qsc, eth=eth, start_worker=False, require_login=False,
+        cookie_secure=cookie_secure)
+    app.testing = True
+    return app.test_client(), qsc, eth, app
+
+
+def _browser_hash_body(direction="eth_to_qsc"):
+    from qsc_swap.crypto import eth_hashlock, sha256_bytes
+    secret = bytes.fromhex("66" * 32)
+    body = {"direction": direction, "eth_asset": "USDC",
+            "taker_eth": BROWSER,
+            "hash_eth": eth_hashlock(secret).hex(),
+            "hash_qsc": sha256_bytes(secret).hex()}
+    body["amount"] = "105" if direction == "eth_to_qsc" else "1000"
+    return body
+
+
+def test_mainnet_browser_secret_swap_refused_without_opt_in(
+        tmp_path, monkeypatch):
+    # Only the exact value "1" opts in; anything else stays closed.
+    from qsc_swap.webapp import _trusted_hash_link_opt_in
+    for value in ("", "0", "true", "yes", " 1"):
+        monkeypatch.setenv("QSC_SWAP_ALLOW_TRUSTED_HASH_LINK", value)
+        assert _trusted_hash_link_opt_in() is False
+    client, qsc, eth, _app = _mainnet_client(tmp_path, monkeypatch)
+    status = client.get("/api/status").get_json()
+    assert status["network"] == "mainnet"
+    assert status["browser_secret_swaps_enabled"] is False
+    for direction in ("eth_to_qsc", "qsc_to_eth"):
+        res = client.post("/api/swaps", json=_browser_hash_body(direction))
+        assert res.status_code == 403, res.get_json()
+        assert "disabled on mainnet" in res.get_json()["error"]
+        assert "QSC_SWAP_ALLOW_TRUSTED_HASH_LINK=1" in \
+            res.get_json()["error"]
+    # Nothing was created, so no taker leg can be stranded either.
+    assert client.get("/api/swaps").get_json() == []
+    # Server-generated secrets are genuinely linked, not trusted:
+    # that flow still works on mainnet without the opt-in.
+    res = client.post("/api/swaps", json={
+        "direction": "eth_to_qsc", "amount": "105", "eth_asset": "USDC"})
+    assert res.status_code == 200, res.get_json()
+    swap_id = res.get_json()["id"]
+    res = client.post(f"/api/swaps/{swap_id}/accept")
+    assert res.status_code == 200, res.get_json()
+    assert res.get_json()["status"] == "in_progress"
+
+
+def test_mainnet_browser_secret_swap_allowed_with_env_opt_in(
+        tmp_path, monkeypatch, caplog):
+    import logging
+    with caplog.at_level(logging.WARNING, logger="qsc_swap.webapp"):
+        client, qsc, eth, _app = _mainnet_client(
+            tmp_path, monkeypatch, allow_env="1")
+    # Enabling it on mainnet must be loud at startup.
+    assert "WARNING" in caplog.text
+    assert "QSC_SWAP_ALLOW_TRUSTED_HASH_LINK=1 on mainnet" in caplog.text
+    assert client.get("/api/status").get_json()[
+        "browser_secret_swaps_enabled"] is True
+    body = _browser_hash_body()
+    res = client.post("/api/swaps", json=body)
+    assert res.status_code == 200, res.get_json()
+    view = res.get_json()
+    tx = eth.lock_token(FakeEthKey(BROWSER), body["hash_eth"],
+                        view["maker_eth"], view["tx_request"]["token"],
+                        int(view["amount_eth_wei"]), view["eth_timeout"])
+    res = client.post(f"/api/swaps/{body['hash_eth']}/submitted",
+                      json={"kind": "lock_eth", "tx": tx})
+    assert res.status_code == 200, res.get_json()
+    res = client.post(f"/api/swaps/{body['hash_eth']}/accept")
+    assert res.status_code == 200, res.get_json()
+    assert res.get_json()["status"] == "in_progress"
+
+
+def test_mainnet_accept_refuses_browser_order_after_restart_without_opt_in(
+        tmp_path, monkeypatch):
+    # Order created while the opt-in was set, taker leg locked; then
+    # the app restarts without it. The maker must not accept, by hand
+    # or via the auto-accept worker.
+    client, qsc, eth, _app = _mainnet_client(
+        tmp_path, monkeypatch, allow_env="1")
+    body = _browser_hash_body()
+    view = client.post("/api/swaps", json=body).get_json()
+    tx = eth.lock_token(FakeEthKey(BROWSER), body["hash_eth"],
+                        view["maker_eth"], view["tx_request"]["token"],
+                        int(view["amount_eth_wei"]), view["eth_timeout"])
+    assert client.post(f"/api/swaps/{body['hash_eth']}/submitted",
+                       json={"kind": "lock_eth", "tx": tx}
+                       ).status_code == 200
+    client2, _qsc, _eth, app2 = _mainnet_client(tmp_path, monkeypatch)
+    # Same state dir, but the fakes were rebuilt; reuse the chains
+    # that hold the taker lock by pointing the new core at them is
+    # unnecessary: the guard fires before any chain call.
+    res = client2.post(f"/api/swaps/{body['hash_eth']}/accept")
+    assert res.status_code == 403, res.get_json()
+    assert "disabled on mainnet" in res.get_json()["error"]
+    core2 = app2.extensions["qsc_swap"]
+    core2._worker_cycle()
+    assert core2._load(core2.maker.store, body["hash_eth"]) is None
+    assert qsc.locks == {}
+
+
+def test_sepolia_and_devnet_browser_secret_swaps_unaffected(tmp_path):
+    client, qsc, eth, clock = _client(tmp_path)
+    assert client.get("/api/status").get_json()[
+        "browser_secret_swaps_enabled"] is True
+    res = client.post("/api/swaps", json=_browser_hash_body())
+    assert res.status_code == 200, res.get_json()
+
+    cfg = load_config("devnet")
+    clock = Clock(now=int(time.time()))
+    app = create_app(
+        cfg, tmp_path / "devnet-state",
+        FakeQscKey(1), FakeEthKey("0x" + "a" * 40),
+        FakeQscKey(2), FakeEthKey("0x" + "b" * 40),
+        qsc=FakeQsc(clock=clock), eth=FakeEth(clock),
+        start_worker=False, require_login=False, cookie_secure=False)
+    app.testing = True
+    res = app.test_client().get("/api/status")
+    assert res.status_code == 200
+    assert res.get_json()["browser_secret_swaps_enabled"] is True
+    # The devnet browser RPC origin is allowed by the CSP.
+    assert "connect-src 'self' http://127.0.0.1:8546" in \
+        res.headers["Content-Security-Policy"]
+
+
+def test_mainnet_requires_secure_cookie(tmp_path, monkeypatch):
+    import pytest
+    with pytest.raises(ValueError, match="QSC_SWAP_COOKIE_SECURE"):
+        _mainnet_client(tmp_path, monkeypatch, cookie_secure=False)
+    # A renamed profile on Ethereum mainnet (chain id 1) is still
+    # production: neither guard can be dropped by renaming.
+    cfg = load_config("sepolia")
+    cfg.name = "custom"
+    cfg.eth_chain_id = 1
+    clock = Clock(now=int(time.time()))
+    with pytest.raises(ValueError, match="QSC_SWAP_COOKIE_SECURE"):
+        create_app(
+            cfg, tmp_path / "state2",
+            FakeQscKey(1), FakeEthKey("0x" + "a" * 40),
+            FakeQscKey(2), FakeEthKey("0x" + "b" * 40),
+            qsc=FakeQsc(clock=clock), eth=FakeEth(clock),
+            start_worker=False, require_login=False)
+    monkeypatch.delenv("QSC_SWAP_ALLOW_TRUSTED_HASH_LINK", raising=False)
+    app = create_app(
+        cfg, tmp_path / "state3",
+        FakeQscKey(1), FakeEthKey("0x" + "a" * 40),
+        FakeQscKey(2), FakeEthKey("0x" + "b" * 40),
+        qsc=FakeQsc(clock=clock), eth=FakeEth(clock),
+        start_worker=False, require_login=False, cookie_secure=True)
+    app.testing = True
+    assert app.test_client().get("/api/status").get_json()[
+        "browser_secret_swaps_enabled"] is False
+
+
+def _assert_security_headers(res):
+    csp = res.headers["Content-Security-Policy"]
+    assert "default-src 'none'" in csp
+    assert "script-src 'self'" in csp
+    assert "style-src 'self'" in csp
+    assert "frame-ancestors 'none'" in csp
+    assert "object-src 'none'" in csp
+    assert "base-uri 'none'" in csp
+    assert "'unsafe-inline'" not in csp
+    assert "'unsafe-eval'" not in csp
+    assert res.headers["X-Content-Type-Options"] == "nosniff"
+    assert res.headers["X-Frame-Options"] == "DENY"
+    assert res.headers["Referrer-Policy"] == "no-referrer"
+    assert "camera=()" in res.headers["Permissions-Policy"]
+    assert "microphone=()" in res.headers["Permissions-Policy"]
+    assert "geolocation=()" in res.headers["Permissions-Policy"]
+    return csp
+
+
+def test_security_headers_on_all_responses(tmp_path):
+    client, *_ = _client(tmp_path)  # sepolia over plain http
+    for res in (client.get("/"), client.get("/styles.css"),
+                client.get("/app.js"), client.get("/api/status"),
+                client.get("/no-such-page"),
+                client.post("/api/login", json={"password": "x"})):
+        csp = _assert_security_headers(res)
+        # Plain-http development: no HSTS, no upgrade directive.
+        assert "Strict-Transport-Security" not in res.headers
+        assert "upgrade-insecure-requests" not in csp
+    # The browser app wallet's direct JSON-RPC origin is the one
+    # connect-src allowance beyond 'self'.
+    csp = client.get("/").headers["Content-Security-Policy"]
+    assert "connect-src 'self' " \
+        "https://ethereum-sepolia-rpc.publicnode.com" in csp
+    assert client.get("/api/status").headers["Cache-Control"] == "no-store"
+
+
+def test_security_headers_hsts_in_https_mode(tmp_path, monkeypatch):
+    client, *_ = _mainnet_client(tmp_path, monkeypatch)  # cookie_secure
+    res = client.get("/")
+    csp = _assert_security_headers(res)
+    assert res.headers["Strict-Transport-Security"] == \
+        "max-age=31536000; includeSubDomains"
+    assert "upgrade-insecure-requests" in csp
+    assert "connect-src 'self' https://ethereum-rpc.publicnode.com" in csp
+    # Behind the TLS proxy the forwarded proto also turns HSTS on.
+    dev, *_ = _client(tmp_path / "dev")
+    res = dev.get("/", headers={"X-Forwarded-Proto": "https"})
+    assert "Strict-Transport-Security" in res.headers
+
+
+def test_csp_rpc_origin_strips_path_and_rejects_junk():
+    from qsc_swap.webapp import _content_security_policy
+    cfg = load_config("sepolia")
+    cfg.eth_rpc = "https://rpc.example.com:8443/v2/dummy-key?x=1"
+    csp = _content_security_policy(cfg, https_mode=True)
+    assert "connect-src 'self' https://rpc.example.com:8443;" in csp
+    assert "dummy-key" not in csp
+    for junk in ("javascript:alert(1)", "https://exa mple.com",
+                 "https://example.com\r\nX-Injected: 1", "", None):
+        cfg.eth_rpc = junk
+        csp = _content_security_policy(cfg, https_mode=False)
+        assert "connect-src 'self';" in csp, junk
+        assert "X-Injected" not in csp
+
+
+def test_deploy_templates_require_tls():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    nginx = (root / "deploy" / "nginx-qsc-swap.conf").read_text()
+    assert "return 301 https://$host$request_uri;" in nginx
+    assert "listen 443 ssl" in nginx
+    assert "ssl_certificate" in nginx
+    assert "Strict-Transport-Security" in nginx
+    assert "proxy_set_header X-Real-IP $remote_addr;" in nginx
+    env = (root / "deploy" / "web.env.example").read_text()
+    assert "\nQSC_SWAP_COOKIE_SECURE=1\n" in env
+    # The trusted-hash-link opt-in ships commented out (off).
+    assert "\n# QSC_SWAP_ALLOW_TRUSTED_HASH_LINK=1\n" in env
+    assert "\nQSC_SWAP_ALLOW_TRUSTED_HASH_LINK" not in env
