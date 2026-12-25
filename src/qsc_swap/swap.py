@@ -14,8 +14,10 @@ from eth_utils import to_checksum_address
 
 from .config import NATIVE_TOKEN
 from .crypto import (
-    SHOR_PER_QSC, blocks_for_seconds, eth_hashlock, generate_secret,
-    qsc_secret_hash, sha256_bytes)
+    SHOR_PER_QSC, blocks_for_seconds, eth_claim_margin_seconds,
+    eth_hashlock, eth_settle_margin_seconds, generate_secret,
+    qsc_claim_margin_blocks, qsc_reveal_eth_margin_seconds,
+    qsc_secret_hash, sha256_bytes, slow_qsc_block_seconds)
 from .eth_side import EthTxError
 from .qsc_side import QscRejectedError, decode_lock_record
 from .state import SwapRecord, SwapStore
@@ -143,7 +145,15 @@ class SwapEngine:
                 f"QSC lock create tx could not be fetched: {exc}")
         if found is None:
             raise SwapError(
-                "QSC lock create tx not found or not confirmed on chain")
+                "QSC lock create tx not found or not confirmed to the "
+                "required depth on chain; wait for more confirmations")
+        if int(getattr(found, "confirmations", 0) or 0) < \
+                max(1, int(self.cfg.qsc_confirmations)):
+            raise SwapError(
+                "QSC lock has %s confirmations, need %s; wait for more "
+                "confirmations before locking a counterleg or revealing "
+                "the secret" % (found.confirmations,
+                                self.cfg.qsc_confirmations))
         canonical_b64 = found.record_b64
         try:
             lock = decode_lock_record(canonical_b64)
@@ -166,11 +176,113 @@ class SwapEngine:
             raise SwapError("QSC lock window is invalid")
         return canonical_b64
 
+    # ---- confirmation depth / deadline margins (H1/H3) --------------
+    def _eth_get_swap(self, hash_eth_hex: str, lock_tx: str | None = None):
+        if lock_tx:
+            try:
+                return self.eth.get_swap(hash_eth_hex, lock_tx=lock_tx)
+            except TypeError:
+                pass  # adapter without lock_tx support; depth checked below
+        return self.eth.get_swap(hash_eth_hex)
+
+    def _require_eth_confirmed(self, swap, action: str) -> None:
+        """Refuse to act against a shallow ETH counterparty lock (H1)."""
+        need = max(1, int(self.cfg.eth_confirmations))
+        if swap.status == "pending":
+            raise SwapError(
+                "ETH lock is pending confirmation depth (%s of %s "
+                "confirmations); wait before %s"
+                % (getattr(swap, "confirmations", None), need, action))
+        depth = getattr(swap, "confirmations", None)
+        if depth is not None and int(depth) < need:
+            raise SwapError(
+                "ETH lock has %s confirmations, need %s; wait before %s"
+                % (depth, need, action))
+        if depth is None and need > 1 and \
+                int(getattr(self.eth, "confirmations", 0) or 0) < need:
+            # Adapter neither reports depth nor enforces the configured
+            # depth itself: fail closed rather than trust "open".
+            raise SwapError(
+                "ETH lock confirmation depth is unknown and the adapter "
+                "does not enforce %s confirmations; refusing to %s"
+                % (need, action))
+
+    def _require_qsc_open_confirmed(self, info, action: str) -> None:
+        """Refuse to act against a shallow QSC counterparty lock (H1)."""
+        need = max(1, int(self.cfg.qsc_confirmations))
+        if info.status == "pending":
+            raise SwapError(
+                "QSC lock is pending confirmation depth (%s of %s "
+                "confirmations); wait before %s"
+                % (getattr(info, "confirmations", None), need, action))
+        depth = getattr(info, "confirmations", None)
+        if depth is not None and int(depth) < need:
+            raise SwapError(
+                "QSC lock has %s confirmations, need %s; wait before %s"
+                % (depth, need, action))
+
+    def _check_eth_reveal_deadline(self, record: SwapRecord,
+                                   eth_timeout: int) -> None:
+        """Refuse an ETH secret-revealing claim too close to a deadline.
+
+        A claim broadcast near the ETH timeout can revert (or land after
+        it) while its secret sits in the mempool: the maker could then
+        claim the QSC leg and refund the ETH leg. The QSC refund height
+        must also leave the maker room to settle after seeing the reveal.
+        Early claims are unaffected.
+        """
+        margin = eth_claim_margin_seconds(self.cfg)
+        remaining = int(eth_timeout) - int(self.clock())
+        if remaining <= margin:
+            raise SwapError(
+                "ETH claim deadline too close to reveal the secret "
+                "safely (%ss left, need more than %ss); refusing to claim"
+                % (remaining, margin))
+        qsc_margin = qsc_claim_margin_blocks(self.cfg)
+        height = self.qsc.height()
+        if int(record.qsc_refund_height) - int(height) <= qsc_margin:
+            raise SwapError(
+                "QSC refund height too close to reveal the secret "
+                "safely (%s blocks left, need more than %s); refusing "
+                "to claim" % (int(record.qsc_refund_height) - int(height),
+                              qsc_margin))
+
+    def _check_qsc_reveal_deadline(self, record: SwapRecord, lock) -> None:
+        """Refuse a QSC secret-revealing claim too close to a deadline.
+
+        Near the QSC refund height a late/reorged claim still reveals the
+        secret while the maker refunds QSC and claims ETH. Near the ETH
+        timeout (QSC blocks slower than nominal stretch the window in
+        wall-clock time) the maker may have no time to claim ETH after
+        seeing the reveal, while the taker refunds ETH. Early claims are
+        unaffected.
+        """
+        height = self.qsc.height()
+        margin_blocks = qsc_claim_margin_blocks(self.cfg)
+        if int(lock.refund_height) - int(height) <= margin_blocks:
+            raise SwapError(
+                "QSC refund height too close to reveal the secret "
+                "safely (%s blocks left, need more than %s); refusing "
+                "to claim" % (int(lock.refund_height) - int(height),
+                              margin_blocks))
+        margin = qsc_reveal_eth_margin_seconds(self.cfg)
+        remaining = int(record.eth_timeout) - int(self.clock())
+        if remaining <= margin:
+            raise SwapError(
+                "ETH deadline too close to reveal the secret safely "
+                "(%ss left, need more than %ss); refusing to claim"
+                % (remaining, margin))
+
     def _accept_qsc_heights(self, record: SwapRecord, lock) -> None:
         """The maker may move the QSC window forward, never back.
 
         The maker moves the window when the order waited past its planned
-        heights. Keep the taker record in sync with the real lock.
+        heights. Keep the taker record in sync with the real lock. The
+        moved window is bounded against the ETH timeout (H3): even if
+        QSC blocks arrive slower than nominal, a claim in the last block
+        before the refund height must still leave the maker time to
+        claim the ETH leg, or the taker could claim QSC after refunding
+        ETH. A window that cannot satisfy that is rejected, not synced.
         """
         unlock = int(lock.unlock_height)
         refund = int(lock.refund_height)
@@ -180,6 +292,23 @@ class SwapEngine:
         agreed_window = int(record.qsc_refund_height) - int(record.qsc_unlock_height)
         if refund - unlock < max(1, agreed_window // 2):
             raise SwapError("QSC lock claim window is too short")
+        if refund - unlock <= qsc_claim_margin_blocks(self.cfg):
+            raise SwapError(
+                "QSC lock claim window leaves no safe reveal margin")
+        if int(record.eth_timeout or 0) > 0:
+            height = self.qsc.height()
+            slow = slow_qsc_block_seconds(self.cfg)
+            # Last-block claim inclusion (one slow block) plus the
+            # maker's ETH settlement inclusion must fit before timeout.
+            latest_safe = height + int(
+                (int(record.eth_timeout) - int(self.clock())
+                 - slow - eth_settle_margin_seconds(self.cfg)) // slow)
+            if refund > latest_safe:
+                raise SwapError(
+                    "QSC lock refund height %s is too late against the "
+                    "ETH deadline %s if QSC blocks run slow; refusing "
+                    "to reveal the secret against this window"
+                    % (refund, record.eth_timeout))
         if unlock != int(record.qsc_unlock_height) or \
                 refund != int(record.qsc_refund_height):
             record.qsc_unlock_height = unlock
@@ -361,9 +490,14 @@ class SwapEngine:
         return record, request
 
     def taker_mark_eth_lock(self, record: SwapRecord, tx_hash: str) -> SwapRecord:
-        """Confirm an ETH lock sent by the taker's browser wallet."""
-        swap = self.eth.get_swap(record.hash_eth_hex)
-        if swap.status != "open":
+        """Confirm an ETH lock sent by the taker's browser wallet.
+
+        Bookkeeping only: a shallow ("pending") lock may be recorded;
+        confirmation depth is enforced before the maker locks the
+        counterleg, not here.
+        """
+        swap = self._eth_get_swap(record.hash_eth_hex, tx_hash)
+        if swap.status not in ("open", "pending"):
             raise SwapError(f"ETH lock is {swap.status}, not open")
         if swap.initiator.lower() != record.taker_eth.lower():
             raise SwapError("ETH lock initiator does not match the browser wallet")
@@ -382,9 +516,10 @@ class SwapEngine:
     def taker_prepare_eth_claim(self, record: SwapRecord,
                                 secret_hex: str | None = None) -> dict:
         """Unsigned claim request for the taker's browser wallet."""
-        swap = self.eth.get_swap(record.hash_eth_hex)
+        swap = self._eth_get_swap(record.hash_eth_hex, record.eth_lock_tx)
         if swap.status == "claimed":
             raise SwapError("ETH swap is already claimed")
+        self._require_eth_confirmed(swap, "revealing the secret")
         if swap.status != "open":
             raise SwapError(f"ETH swap is {swap.status}, cannot claim")
         if swap.recipient.lower() != record.taker_eth.lower():
@@ -397,6 +532,7 @@ class SwapEngine:
             raise SwapError("ETH swap amount mismatch")
         if int(swap.timeout) <= int(self.clock()):
             raise SwapError("ETH swap already timed out")
+        self._check_eth_reveal_deadline(record, int(swap.timeout))
         record.eth_timeout = int(swap.timeout)
         self.store.save(record)
         secret = self._taker_secret(record, secret_hex)
@@ -432,7 +568,7 @@ class SwapEngine:
         swap = self.eth.get_swap(record.hash_eth_hex)
         if swap.status == "refunded":
             raise SwapError("ETH swap is already refunded")
-        if swap.status != "open":
+        if swap.status not in ("open", "pending"):
             raise SwapError(f"ETH swap is {swap.status}, cannot refund")
         if not self._eth_refund_ready(swap):
             raise SwapError("ETH refund timeout not reached")
@@ -469,11 +605,15 @@ class SwapEngine:
             raise SwapError("QSC is already claimed")
         if info.status == "refunded":
             raise SwapError("QSC lock is refunded")
+        self._require_qsc_open_confirmed(info, "revealing the secret")
+        if info.status != "open":
+            raise SwapError(f"QSC lock is {info.status}, cannot claim")
         height = self.qsc.height()
         if height < int(lock.unlock_height):
             raise SwapError("QSC claim window has not opened yet")
         if height >= int(lock.refund_height):
             raise SwapError("QSC claim window has closed")
+        self._check_qsc_reveal_deadline(record, lock)
         record.qsc_lock_tx = qsc_lock_tx
         record.qsc_lock_record_b64 = qsc_record_b64
         self.store.save(record)
@@ -500,7 +640,7 @@ class SwapEngine:
             record.status = "refunded"
             self.store.save(record)
             return record
-        if swap.status != "open":
+        if swap.status not in ("open", "pending"):
             raise SwapError(f"ETH swap is {swap.status}, cannot refund")
         if not self._eth_refund_ready(swap):
             raise SwapError("ETH refund timeout not reached")
@@ -614,10 +754,13 @@ class SwapEngine:
                     "lock was found on chain yet; refusing to lock again")
             # Record saved but never submitted (crash before create_lock)
             # and no lock on chain: fall through and lock, reusing it.
-        swap = self.eth.get_swap(hash_eth_hex)
+        swap = self._eth_get_swap(hash_eth_hex, eth_lock_tx)
         token = _norm_token(swap.token)
         symbol, _label, decimals, _min = self._asset(token)
         self._check_amounts(amount_eth_wei, amount_qsc_shor, token)
+        # H1: never lock the QSC counterleg against an ETH lock a reorg
+        # could still erase.
+        self._require_eth_confirmed(swap, "locking the QSC counterleg")
         if swap.status != "open":
             raise SwapError(f"ETH swap is {swap.status}, not open")
         if swap.initiator.lower() != taker_eth.lower():
@@ -676,10 +819,12 @@ class SwapEngine:
         refund_height = max(int(refund_height), min_refund, unlock_height + 1)
         # The taker can claim QSC up to refund_height. After that claim the
         # maker must still claim the ETH side before the ETH lock expires.
-        # Refuse to lock QSC when the ETH lock ends too soon.
-        need_blocks = (int(refund_height) - int(height)
-                       + int(self.cfg.qsc_confirmations) + 2)
-        need_seconds = need_blocks * int(self.cfg.qsc_block_interval)
+        # Refuse to lock QSC when the ETH lock ends too soon, estimating
+        # QSC block time at the slow-block rate (H3): slower-than-nominal
+        # blocks stretch the claim window towards the ETH deadline.
+        slow = slow_qsc_block_seconds(self.cfg)
+        need_seconds = ((int(refund_height) - int(height) + 1) * slow
+                        + eth_settle_margin_seconds(self.cfg))
         if int(swap.timeout) - int(self.clock()) < need_seconds:
             raise SwapError(
                 "ETH lock expires too soon to lock QSC safely")
@@ -763,6 +908,9 @@ class SwapEngine:
             record.status = "complete"
             record.note("eth claimed")
             self.store.save(record)
+            return record
+        if info.status == "pending":
+            # Create tx not yet at confirmation depth; wait, do not act.
             return record
         if info.status in ("open", "unknown") and \
                 self.qsc.height() >= int(record.qsc_refund_height):
@@ -904,11 +1052,15 @@ class SwapEngine:
             raise SwapError("QSC is already claimed")
         if info.status == "refunded":
             raise SwapError("QSC lock is refunded")
+        self._require_qsc_open_confirmed(info, "revealing the secret")
+        if info.status != "open":
+            raise SwapError(f"QSC lock is {info.status}, cannot claim")
         height = self.qsc.height()
         if height < int(lock.unlock_height):
             raise SwapError("QSC claim window has not opened yet")
         if height >= int(lock.refund_height):
             raise SwapError("QSC claim window has closed")
+        self._check_qsc_reveal_deadline(record, lock)
         record.qsc_lock_tx = qsc_lock_tx
         record.qsc_lock_record_b64 = qsc_record_b64
         self.store.save(record)
@@ -967,11 +1119,12 @@ class SwapEngine:
         return record
 
     def taker_claim_eth(self, record: SwapRecord) -> SwapRecord:
-        swap = self.eth.get_swap(record.hash_eth_hex)
+        swap = self._eth_get_swap(record.hash_eth_hex, record.eth_lock_tx)
         if swap.status == "claimed":
             record.status = "complete"
             self.store.save(record)
             return record
+        self._require_eth_confirmed(swap, "revealing the secret")
         if swap.status != "open":
             raise SwapError(f"ETH swap is {swap.status}, cannot claim")
         if swap.recipient.lower() != record.taker_eth.lower():
@@ -984,6 +1137,7 @@ class SwapEngine:
             raise SwapError("ETH swap amount mismatch")
         if int(swap.timeout) <= int(self.clock()):
             raise SwapError("ETH swap already timed out")
+        self._check_eth_reveal_deadline(record, int(swap.timeout))
         record.eth_timeout = int(swap.timeout)
         tx = self.eth.claim(self.eth_key, record.hash_eth_hex,
                             record.secret_hex)
@@ -1114,14 +1268,22 @@ class SwapEngine:
                          expected_rate)
         info = self.qsc.lock_status(qsc_lock_tx, from_height=1,
                                     record_b64=qsc_record_b64)
+        # H1: never lock the ETH counterleg against a QSC lock a reorg
+        # could still erase (fetch_create_lock above already enforces
+        # depth; this is defense in depth against a shallow status).
+        self._require_qsc_open_confirmed(
+            info, "locking the ETH counterleg")
         if info.status != "open":
             raise SwapError(f"QSC lock is {info.status}, not open")
         t2 = int(t2_seconds or self.cfg.t2_seconds)
         eth_timeout = int(self.clock()) + t2
         if int(lock.refund_height) <= self.qsc.height():
             raise SwapError("QSC lock already at refund height")
+        # Slow-block estimate (H3): the QSC refund height must leave the
+        # maker time to claim QSC after the ETH timeout even if QSC
+        # blocks arrive slower than nominal.
         min_refund = self.qsc.height() + blocks_for_seconds(
-            2 * t2, self.cfg.qsc_block_interval,
+            2 * t2, slow_qsc_block_seconds(self.cfg),
             self.cfg.qsc_confirm_margin_blocks) - 1
         if int(lock.refund_height) < min_refund:
             raise SwapError(
@@ -1178,9 +1340,13 @@ class SwapEngine:
 
     def maker_mark_eth_lock(self, record: SwapRecord,
                             tx_hash: str) -> SwapRecord:
-        """Record a maker ETH lock found on chain after a lost reply."""
-        swap = self.eth.get_swap(record.hash_eth_hex)
-        if swap.status != "open":
+        """Record a maker ETH lock found on chain after a lost reply.
+
+        Bookkeeping only: a shallow ("pending") lock may be recorded;
+        depth is enforced before the taker reveals the secret.
+        """
+        swap = self._eth_get_swap(record.hash_eth_hex, tx_hash)
+        if swap.status not in ("open", "pending"):
             raise SwapError(f"ETH lock is {swap.status}, not open")
         if swap.initiator.lower() != record.maker_eth.lower():
             raise SwapError("ETH lock initiator does not match the maker")
@@ -1198,6 +1364,10 @@ class SwapEngine:
 
     def maker_settle_b(self, record: SwapRecord) -> SwapRecord:
         swap = self.eth.get_swap(record.hash_eth_hex)
+        if swap.status == "pending":
+            # Maker ETH lock not yet at confirmation depth; wait rather
+            # than refunding or settling against a reorg-able lock.
+            return record
         if swap.status == "claimed":
             if swap.preimage and int(swap.preimage, 16) != 0:
                 secret = bytes.fromhex(swap.preimage.removeprefix("0x"))
@@ -1212,6 +1382,8 @@ class SwapEngine:
                     record.status = "refunded"
                     record.note("qsc lock was already refunded")
                     self.store.save(record)
+                    return record
+                if info.status == "pending":
                     return record
                 if info.status != "open":
                     raise SwapError(f"QSC lock is {info.status}, cannot claim")
