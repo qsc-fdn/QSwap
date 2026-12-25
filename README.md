@@ -52,7 +52,7 @@ qsc-swap-web --network devnet --state-dir /tmp/qsc-web \
   test token tUSDT (`0x027847Dc41C7a3198a28B9c7B27B5a0BC5bD23A0`, `faucet()`
   gives 10,000 per call). Mainnet uses the real USDC and USDT addresses.
   Token locks call `lockToken`; the browser wallet first sends an `approve`
-  transaction for a very large allowance, so later swaps skip the approve.
+  transaction for exactly the lock amount, so no standing allowance remains.
   If the old allowance is nonzero and too small, it is reset to zero first
   (USDT rule). The maker's wallet must hold the token to lock it, and both
   wallets still need a little ETH for gas. Prices are fixed per 1 QSC: a user
@@ -253,14 +253,26 @@ Keccak-512 hash.
 
 ## Setup
 
-Requires a QSC_node checkout that is importable. On Python 3.13:
+Requires Python >= 3.10 and a QSC_node checkout (pinned commit `764e177`)
+that is importable. The `qsc` package is not on PyPI (its distribution name
+is `QSC_jimhe`), so it is not declared in `pyproject.toml`; install it from
+the checkout. Exact dependency versions are pinned in `requirements.lock`:
 
 ```sh
-python3.13 -m venv .venv
-.venv/bin/pip install -e ../QSC_node   # plus QSC_node's deps; plyvel may need a wheel
-.venv/bin/pip install -e .
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.lock
+# QSC_node's own runtime deps; requirements.lock as constraints keeps
+# pycryptodome <4 (eth-keyfile's cap) instead of QSC_node's 4.x lock pin.
+# plyvel may need a wheel.
+.venv/bin/pip install -c requirements.lock -r ../QSC_node/requirements.txt
+.venv/bin/pip install --no-deps -e ../QSC_node
+.venv/bin/pip install --no-deps -e .
 # or: PYTHONPATH=src .venv/bin/python -m qsc_swap.cli ...
 ```
+
+For development without the lockfile, `pip install -e '.[dev]'` installs
+the ranges from `pyproject.toml` plus pytest (the `qsc` checkout install
+above is still required).
 
 Config profiles are in `config/networks.json`. `sepolia` points at the
 QuantaSwap `HTLCv3` Sepolia address, the public Sepolia RPC
@@ -311,6 +323,8 @@ qsc-swap show --swap-id <hash>
 
 ## Test
 
+pytest comes from the `dev` extra / `requirements.lock` (see Setup):
+
 ```sh
 .venv/bin/python -m pytest -q tests
 ```
@@ -350,7 +364,7 @@ blocks. The tests cover:
 
 - both directions end to end: ETH lock, QSC lock, claim, maker settle, with
   balance changes and on-chain status checks;
-- approve once (nonce delta 2 then 1, allowance stays near the max) and the
+- exact-amount approval per lock (nonce delta 2 each time, allowance back to 0) and the
   skipped QSC gas top-up when the taker already holds QSC;
 - refund paths both ways: maker QSC refund at the refund block, taker ETH
   refund at timeout, maker token refund at timeout, taker QSC refund at the

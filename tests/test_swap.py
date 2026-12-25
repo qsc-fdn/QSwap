@@ -339,7 +339,10 @@ def test_mark_eth_lock_rejects_wrong_token(tmp_path):
         taker.taker_mark_eth_lock(rec, tx)
 
 
-def test_taker_rejects_tampered_qsc_lock(tmp_path):
+def test_taker_claim_uses_onchain_record_not_supplied_blob(tmp_path):
+    # C2: the supplied record_b64 is only a hint. A tampered blob cannot
+    # change the terms: the claim uses the record built from the on-chain
+    # create tx, so the taker still claims the full locked amount.
     taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
     eth_wei, qsc_shor = _amounts()
     rec = taker.taker_lock_eth(eth_wei, qsc_shor,
@@ -350,12 +353,85 @@ def test_taker_rejects_tampered_qsc_lock(tmp_path):
     record.amount = int(record.amount) // 2
     bad_b64 = base64.b64encode(
         record.SerializeToString(deterministic=True)).decode("ascii")
+    qsc.height_value = max(qsc.height_value, rec.qsc_unlock_height)
+    out = taker.taker_claim_qsc(rec, maker_rec.qsc_lock_tx, bad_b64)
+    assert out.status == "complete"
+    assert qsc.locks[maker_rec.qsc_lock_tx]["status"] == "claimed"
+    stored = qsc_pb2.TimelockRecord()
+    stored.ParseFromString(base64.b64decode(out.qsc_lock_record_b64))
+    assert int(stored.amount) == qsc_shor
+
+
+def _fabricated_b64(sender, beneficiary, amount, secret_hash_hex,
+                    unlock=20, refund=200):
+    record = qsc_pb2.TimelockRecord(
+        timelock=b"\x09" * 32, sender=sender, beneficiary=beneficiary,
+        escrow=b"\x07" * 64, amount=int(amount), unlock_height=unlock,
+        refund_height=refund, secret_hash=bytes.fromhex(secret_hash_hex))
+    return base64.b64encode(
+        record.SerializeToString(deterministic=True)).decode("ascii")
+
+
+def test_maker_lock_eth_rejects_fabricated_qsc_record(tmp_path):
+    # C2 direction B: a fabricated full-amount blob pointing at an unknown
+    # or dust on-chain tx must not make the maker lock stablecoins.
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_qsc(qsc_shor, eth_wei,
+                               maker.qsc_key.address.hex(),
+                               maker.eth_key.address)
+    # Unknown tx id + fabricated blob with the agreed terms.
     with pytest.raises(SwapError):
-        taker.taker_claim_qsc(rec, maker_rec.qsc_lock_tx, bad_b64)
+        maker.maker_lock_eth(
+            rec.hash_eth_hex, rec.hash_qsc_hex, rec.taker_eth, rec.taker_qsc,
+            rec.amount_eth_wei, rec.amount_qsc_shor, "ab" * 32,
+            rec.qsc_lock_record_b64)
+    assert eth.get_swap(rec.hash_eth_hex).status == "none"
+    # Real tx id, but the on-chain lock is dust; blob still claims full.
+    qsc.locks[rec.qsc_lock_tx]["amount"] = 1
+    with pytest.raises(SwapError):
+        maker.maker_lock_eth(
+            rec.hash_eth_hex, rec.hash_qsc_hex, rec.taker_eth, rec.taker_qsc,
+            rec.amount_eth_wei, rec.amount_qsc_shor, rec.qsc_lock_tx,
+            rec.qsc_lock_record_b64)
+    assert eth.get_swap(rec.hash_eth_hex).status == "none"
+    assert not maker.store.list()
+
+
+def test_taker_claim_rejects_fake_maker_qsc_lock(tmp_path):
+    # C2 direction A: a fake maker record must not make the taker reveal
+    # the secret in a claim tx.
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_eth(eth_wei, qsc_shor,
+                               maker.eth_key.address, maker.qsc_key.address.hex())
+    fake_b64 = _fabricated_b64(maker.qsc_key.address, taker.qsc_key.address,
+                               qsc_shor, rec.hash_qsc_hex,
+                               rec.qsc_unlock_height, rec.qsc_refund_height)
+    qsc.height_value = max(qsc.height_value, rec.qsc_unlock_height)
+    with pytest.raises(SwapError):
+        taker.taker_claim_qsc(rec, "cd" * 32, fake_b64)
+    assert rec.qsc_claim_tx is None
+    assert not qsc.locks
+    with pytest.raises(SwapError):
+        taker.taker_prepare_qsc_claim(
+            rec, "cd" * 32, fake_b64, b"pk".hex(), "ml_dsa_44")
+    assert rec.qsc_claim_tx is None
+
+
+def test_taker_mark_qsc_lock_rejects_unconfirmed_or_unknown_tx(tmp_path):
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_qsc(qsc_shor, eth_wei,
+                               maker.qsc_key.address.hex(),
+                               maker.eth_key.address)
+    qsc.locks[rec.qsc_lock_tx]["confirmations"] = 0
+    with pytest.raises(SwapError):
+        taker.taker_mark_qsc_lock(rec, rec.qsc_lock_tx,
+                                  rec.qsc_lock_record_b64)
 
 
 def test_maker_keeps_record_when_qsc_lock_reply_is_lost(tmp_path):
-    from qsc_swap.qsc_side import QscRejectedError
     taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
     eth_wei, qsc_shor = _amounts()
     rec = taker.taker_lock_eth(eth_wei, qsc_shor,
@@ -371,7 +447,39 @@ def test_maker_keeps_record_when_qsc_lock_reply_is_lost(tmp_path):
         maker.maker_lock_qsc(**order)
     saved = maker.store.load(rec.id)
     assert saved.qsc_lock_tx is None
+    assert saved.qsc_lock_unconfirmed is True
     assert "unconfirmed" in saved.events[-1]["text"]
+
+    # C3: a retry while the submission is unconfirmed and no lock is found
+    # on chain must not submit a second lock.
+    calls = []
+    qsc.create_lock = lambda *a, **k: calls.append(a)
+    with pytest.raises(SwapError):
+        maker.maker_lock_qsc(**order)
+    assert calls == []
+    assert maker.store.load(rec.id).qsc_lock_tx is None
+
+    # The lock did land on chain: the retry recovers it, still one lock.
+    qsc.find_locks = True
+    qsc.create_lock = real_create
+    lock_id, _b64 = qsc.create_lock(
+        maker.qsc_key, taker.qsc_key.address, qsc_shor,
+        order["unlock_height"], order["refund_height"],
+        bytes.fromhex(rec.hash_qsc_hex))
+    out = maker.maker_lock_qsc(**order)
+    assert out.qsc_lock_tx == lock_id
+    assert out.qsc_lock_unconfirmed is False
+    assert list(qsc.locks) == [lock_id]
+
+
+def test_maker_lock_qsc_clear_rejection_allows_retry(tmp_path):
+    from qsc_swap.qsc_side import QscRejectedError
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_eth(eth_wei, qsc_shor,
+                               maker.eth_key.address, maker.qsc_key.address.hex())
+    order = _order(rec)
+    real_create = qsc.create_lock
 
     def rejected(*args, **kwargs):
         raise QscRejectedError("QSC node rejected tx: VALIDATION_FAILED",
@@ -380,9 +488,11 @@ def test_maker_keeps_record_when_qsc_lock_reply_is_lost(tmp_path):
     qsc.create_lock = rejected
     with pytest.raises(QscRejectedError):
         maker.maker_lock_qsc(**order)
-    with pytest.raises(Exception):
-        maker.store.load(rec.id)
+    assert not maker.store.list()
     qsc.create_lock = real_create
+    out = maker.maker_lock_qsc(**order)
+    assert out.qsc_lock_tx
+    assert list(qsc.locks) == [out.qsc_lock_tx]
 
 
 def test_taker_qsc_lock_keeps_unconfirmed_record(tmp_path):
@@ -441,3 +551,302 @@ def test_maker_lock_qsc_tops_up_only_the_claim_fee_shortfall(tmp_path):
     maker_rec = maker.maker_lock_qsc(**_order(rec))
     assert maker_rec.gas_topup_tx
     assert qsc.topups[-1] == (taker.qsc_key.address, 600)
+
+
+def _maker_eth_args(rec):
+    return (rec.hash_eth_hex, rec.hash_qsc_hex, rec.taker_eth, rec.taker_qsc,
+            rec.amount_eth_wei, rec.amount_qsc_shor, rec.qsc_lock_tx,
+            rec.qsc_lock_record_b64)
+
+
+def test_maker_lock_qsc_double_accept_locks_once(tmp_path):
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_eth(eth_wei, qsc_shor,
+                               maker.eth_key.address, maker.qsc_key.address.hex())
+    qsc.balances[taker.qsc_key.address] = 0
+    first = maker.maker_lock_qsc(**_order(rec))
+    second = maker.maker_lock_qsc(**_order(rec))
+    assert second.qsc_lock_tx == first.qsc_lock_tx
+    assert list(qsc.locks) == [first.qsc_lock_tx]
+    assert len(qsc.topups) == 1
+
+
+def test_maker_lock_eth_double_accept_locks_once(tmp_path):
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_qsc(qsc_shor, eth_wei,
+                               maker.qsc_key.address.hex(),
+                               maker.eth_key.address)
+    first = maker.maker_lock_eth(*_maker_eth_args(rec))
+    second = maker.maker_lock_eth(*_maker_eth_args(rec))
+    assert second.eth_lock_tx == first.eth_lock_tx
+    assert list(eth.swaps) == [rec.hash_eth_hex]
+
+
+def test_maker_lock_eth_recovers_after_lost_reply(tmp_path):
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_qsc(qsc_shor, eth_wei,
+                               maker.qsc_key.address.hex(),
+                               maker.eth_key.address)
+    real_lock = eth.lock_native
+
+    def lost(*args, **kwargs):
+        real_lock(*args, **kwargs)
+        raise TimeoutError("reply lost")
+
+    eth.lock_native = lost
+    with pytest.raises(TimeoutError):
+        maker.maker_lock_eth(*_maker_eth_args(rec))
+    eth.lock_native = real_lock
+    out = maker.maker_lock_eth(*_maker_eth_args(rec))
+    assert out.eth_lock_tx == eth.swaps[rec.hash_eth_hex]["lock_tx"]
+    assert list(eth.swaps) == [rec.hash_eth_hex]
+
+
+def test_maker_lock_qsc_recovers_lock_after_store_loss(tmp_path):
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_eth(eth_wei, qsc_shor,
+                               maker.eth_key.address, maker.qsc_key.address.hex())
+    first = maker.maker_lock_qsc(**_order(rec))
+    maker.store.delete(rec.id)
+    qsc.find_locks = True
+    out = maker.maker_lock_qsc(**_order(rec))
+    assert out.qsc_lock_tx == first.qsc_lock_tx
+    assert list(qsc.locks) == [first.qsc_lock_tx]
+
+
+def test_maker_lock_eth_recovers_lock_after_store_loss(tmp_path):
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_qsc(qsc_shor, eth_wei,
+                               maker.qsc_key.address.hex(),
+                               maker.eth_key.address)
+    first = maker.maker_lock_eth(*_maker_eth_args(rec))
+    maker.store.delete(rec.id)
+    out = maker.maker_lock_eth(*_maker_eth_args(rec))
+    assert out.eth_lock_tx == first.eth_lock_tx
+    assert list(eth.swaps) == [rec.hash_eth_hex]
+
+
+def test_maker_reaccept_with_different_terms_is_rejected(tmp_path):
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_eth(eth_wei, qsc_shor,
+                               maker.eth_key.address, maker.qsc_key.address.hex())
+    maker.maker_lock_qsc(**_order(rec))
+    order = _order(rec)
+    order["amount_qsc_shor"] = qsc_shor * 2
+    with pytest.raises(SwapError):
+        maker.maker_lock_qsc(**order)
+    assert len(qsc.locks) == 1
+
+
+def test_maker_accept_does_not_overwrite_initiator_record(tmp_path):
+    # Shared store: the responder record (secret_hex="") must not destroy
+    # the initiator's secret for the same hashlock.
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_eth(eth_wei, qsc_shor,
+                               maker.eth_key.address, maker.qsc_key.address.hex())
+    maker.store = taker.store
+    with pytest.raises(SwapError):
+        maker.maker_lock_qsc(**_order(rec))
+    assert taker.store.load(rec.id).secret_hex == rec.secret_hex
+    assert not qsc.locks
+
+
+def test_maker_lock_qsc_concurrent_double_accept_locks_once(tmp_path):
+    import threading
+    import time as time_module
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_eth(eth_wei, qsc_shor,
+                               maker.eth_key.address, maker.qsc_key.address.hex())
+    real_create = qsc.create_lock
+
+    def slow_create(*args, **kwargs):
+        time_module.sleep(0.2)
+        return real_create(*args, **kwargs)
+
+    qsc.create_lock = slow_create
+    results, errors = [], []
+
+    def accept():
+        try:
+            results.append(maker.maker_lock_qsc(**_order(rec)))
+        except Exception as exc:  # noqa: BLE001 - asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=accept) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert len(qsc.locks) == 1
+    assert results[0].qsc_lock_tx == results[1].qsc_lock_tx
+
+
+def test_maker_lock_eth_concurrent_double_accept_locks_once(tmp_path):
+    import threading
+    import time as time_module
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_qsc(qsc_shor, eth_wei,
+                               maker.qsc_key.address.hex(),
+                               maker.eth_key.address)
+    real_lock = eth.lock_native
+
+    def slow_lock(*args, **kwargs):
+        time_module.sleep(0.2)
+        return real_lock(*args, **kwargs)
+
+    eth.lock_native = slow_lock
+    results, errors = [], []
+
+    def accept():
+        try:
+            results.append(maker.maker_lock_eth(*_maker_eth_args(rec)))
+        except Exception as exc:  # noqa: BLE001 - asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=accept) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert len(eth.swaps) == 1
+    assert results[0].eth_lock_tx == results[1].eth_lock_tx
+
+
+# ---- H1: confirmation depth on counterparty locks --------------------
+
+def test_maker_lock_qsc_waits_for_eth_confirmation_depth(tmp_path):
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)  # sepolia: 6 conf
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_eth(eth_wei, qsc_shor,
+                               maker.eth_key.address, maker.qsc_key.address.hex())
+    eth.swaps[rec.hash_eth_hex]["confirmations"] = 2
+    with pytest.raises(SwapError, match="confirmations"):
+        maker.maker_lock_qsc(**_order(rec))
+    assert not qsc.locks  # no counterleg against a reorg-able lock
+    eth.swaps[rec.hash_eth_hex]["confirmations"] = 6
+    maker_rec = maker.maker_lock_qsc(**_order(rec))
+    assert maker_rec.qsc_lock_tx
+
+
+def test_maker_lock_eth_waits_for_qsc_confirmation_depth(tmp_path):
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)  # sepolia: 3 conf
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_qsc(qsc_shor, eth_wei,
+                               maker.qsc_key.address.hex(), maker.eth_key.address)
+    qsc.locks[rec.qsc_lock_tx]["confirmations"] = 1
+    with pytest.raises(SwapError, match="confirmations"):
+        maker.maker_lock_eth(*_maker_eth_args(rec))
+    assert eth.get_swap(rec.hash_eth_hex).status == "none"
+    qsc.locks[rec.qsc_lock_tx]["confirmations"] = 3
+    maker_rec = maker.maker_lock_eth(*_maker_eth_args(rec))
+    assert maker_rec.eth_lock_tx
+
+
+def test_taker_claim_eth_waits_for_maker_lock_depth(tmp_path):
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_qsc(qsc_shor, eth_wei,
+                               maker.qsc_key.address.hex(), maker.eth_key.address)
+    maker.maker_lock_eth(*_maker_eth_args(rec))
+    eth.swaps[rec.hash_eth_hex]["confirmations"] = 1
+    with pytest.raises(SwapError, match="confirmations"):
+        taker.taker_claim_eth(rec)  # must not reveal secret yet
+    assert eth.get_swap(rec.hash_eth_hex).status == "open"
+    eth.swaps[rec.hash_eth_hex]["confirmations"] = 6
+    taker.taker_claim_eth(rec)
+    assert eth.get_swap(rec.hash_eth_hex).status == "claimed"
+
+
+def test_taker_claim_qsc_waits_for_maker_lock_depth(tmp_path):
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_eth(eth_wei, qsc_shor,
+                               maker.eth_key.address, maker.qsc_key.address.hex())
+    maker_rec = maker.maker_lock_qsc(**_order(rec))
+    qsc.height_value = max(qsc.height_value, rec.qsc_unlock_height)
+    qsc.locks[maker_rec.qsc_lock_tx]["confirmations"] = 1
+    with pytest.raises(SwapError, match="confirmations"):
+        taker.taker_claim_qsc(rec, maker_rec.qsc_lock_tx,
+                              maker_rec.qsc_lock_record_b64)
+    assert qsc.locks[maker_rec.qsc_lock_tx]["status"] == "open"
+    qsc.locks[maker_rec.qsc_lock_tx]["confirmations"] = 3
+    taker.taker_claim_qsc(rec, maker_rec.qsc_lock_tx,
+                          maker_rec.qsc_lock_record_b64)
+    assert qsc.locks[maker_rec.qsc_lock_tx]["status"] == "claimed"
+
+
+# ---- H3: deadline safety margins on secret-revealing claims ----------
+
+def test_taker_claim_eth_refused_too_close_to_eth_timeout(tmp_path):
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_qsc(qsc_shor, eth_wei,
+                               maker.qsc_key.address.hex(), maker.eth_key.address)
+    maker_rec = maker.maker_lock_eth(*_maker_eth_args(rec))
+    clock.now = maker_rec.eth_timeout - 60  # inside the 600s margin
+    with pytest.raises(SwapError, match="too close"):
+        taker.taker_claim_eth(rec)
+    with pytest.raises(SwapError, match="too close"):
+        taker.taker_prepare_eth_claim(rec)
+    assert eth.get_swap(rec.hash_eth_hex).status == "open"  # secret safe
+    # An operator-configured smaller margin re-allows the claim.
+    taker.cfg.eth_claim_margin_seconds = 30
+    taker.taker_claim_eth(rec)
+    assert eth.get_swap(rec.hash_eth_hex).status == "claimed"
+
+
+def test_taker_claim_qsc_refused_too_close_to_refund_height(tmp_path):
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_eth(eth_wei, qsc_shor,
+                               maker.eth_key.address, maker.qsc_key.address.hex())
+    maker_rec = maker.maker_lock_qsc(**_order(rec))
+    qsc.height_value = maker_rec.qsc_refund_height - 3  # margin is 7 blocks
+    with pytest.raises(SwapError, match="too close"):
+        taker.taker_claim_qsc(rec, maker_rec.qsc_lock_tx,
+                              maker_rec.qsc_lock_record_b64)
+    assert qsc.locks[maker_rec.qsc_lock_tx]["status"] == "open"
+
+
+def test_taker_claim_qsc_refused_too_close_to_eth_deadline(tmp_path):
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_eth(eth_wei, qsc_shor,
+                               maker.eth_key.address, maker.qsc_key.address.hex())
+    maker_rec = maker.maker_lock_qsc(**_order(rec))
+    qsc.height_value = max(qsc.height_value, rec.qsc_unlock_height)
+    clock.now = rec.eth_timeout - 60  # maker could not settle ETH in time
+    with pytest.raises(SwapError, match="too (close|late)"):
+        taker.taker_claim_qsc(rec, maker_rec.qsc_lock_tx,
+                              maker_rec.qsc_lock_record_b64)
+    assert qsc.locks[maker_rec.qsc_lock_tx]["status"] == "open"
+
+
+def test_taker_claim_rejects_qsc_window_too_late_vs_eth_deadline(tmp_path):
+    # A maker window whose refund height is far beyond what the ETH
+    # deadline can support if QSC blocks run slow must be rejected
+    # before the secret is revealed, even though it only moved forward.
+    taker, maker, qsc, eth, clock, *_ = _setup(tmp_path)
+    eth_wei, qsc_shor = _amounts()
+    rec = taker.taker_lock_eth(eth_wei, qsc_shor,
+                               maker.eth_key.address, maker.qsc_key.address.hex())
+    lock_id, lock_b64 = qsc.create_lock(
+        maker.qsc_key, taker.qsc_key.address, qsc_shor,
+        rec.qsc_unlock_height, rec.qsc_refund_height + 500,
+        bytes.fromhex(rec.hash_qsc_hex))
+    qsc.height_value = rec.qsc_unlock_height
+    with pytest.raises(SwapError, match="too late"):
+        taker.taker_claim_qsc(rec, lock_id, lock_b64)
+    assert qsc.locks[lock_id]["status"] == "open"
+    assert rec.qsc_claim_tx is None

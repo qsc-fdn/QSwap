@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -23,9 +24,10 @@ GET_SWAP = "getSwap(bytes32)"
 APPROVE = "approve(address,uint256)"
 ALLOWANCE = "allowance(address,address)"
 BALANCE_OF = "balanceOf(address)"
-# One large approve covers later swaps. A nonzero allowance that is too small
-# is reset to zero first (USDT refuses a nonzero-to-nonzero approve change).
-MAX_TOKEN_APPROVAL = (1 << 256) - 1
+# Approvals are for the exact lock amount only, never unlimited: a bug or
+# compromise in the HTLC contract can then take at most one swap's tokens.
+# A nonzero allowance that is too small is reset to zero first (USDT refuses
+# a nonzero-to-nonzero approve change).
 
 GARDEN_INITIATE = "initiate(address,uint256,uint256,bytes32)"
 GARDEN_REDEEM = "redeem(bytes32,bytes)"
@@ -109,6 +111,12 @@ class EthSwap:
     timeout: int
     status: str
     preimage: str
+    # Confirmation depth of the lock (open) or settlement (claimed /
+    # refunded) when the adapter could determine it, else None. An open
+    # lock shallower than the adapter's configured depth is reported as
+    # status "pending", never "open" (H1).
+    confirmations: int | None = None
+    block_number: int | None = None
 
 
 class EthHTLC:
@@ -124,11 +132,42 @@ class EthHTLC:
         self.confirmations = int(confirmations)
         self.timeout = timeout
         self._rpc_id = 0
-        self._session = requests.Session()
+        self._rpc_id_lock = threading.Lock()
+        self._session_local = threading.local()
         self._pending_raw: dict[str, str] = {}
-        # Serialize sends from one key so nonces never collide when two swaps
-        # run at the same time.
+        # Held only for the nonce-reserve/sign/broadcast critical section
+        # in _send, never across a receipt wait (H4), so one stuck tx does
+        # not block settlements for other swaps from the same key.
         self._send_lock = threading.RLock()
+        # Next nonce to use per sender address, reserved under _send_lock
+        # before broadcast. Kept even if the broadcast reply is lost: the
+        # tx may have landed, and reusing its nonce would collide.
+        self._next_nonce: dict[str, int] = {}
+        # Exact-amount approvals race if two locks for the same
+        # owner/token/spender interleave (allowance read -> approve ->
+        # lock). Serialize that sequence per token, not globally; the
+        # lock confirmation wait still happens outside it.
+        self._token_locks_guard = threading.Lock()
+        self._token_locks: dict[tuple, threading.RLock] = {}
+        # hashlock -> lock tx block, once found, for confirmation depth.
+        self._lock_block_cache: dict[str, int] = {}
+        # hashlock -> head at last fruitless lock-tx scan, so polling a
+        # lock older than the scan window does not rescan every time.
+        self._lock_scan_miss: dict[str, int] = {}
+
+    @property
+    def _session(self):
+        session = getattr(self._session_local, "session", None)
+        if session is None:
+            session = requests.Session()
+            self._session_local.session = session
+        return session
+
+    def _token_lock(self, owner: str, token: str, spender: str):
+        key = (str(owner).lower(), str(token).lower(),
+               str(spender).lower())
+        with self._token_locks_guard:
+            return self._token_locks.setdefault(key, threading.RLock())
 
     def get_transaction(self, txhash_hex: str):
         return self.rpc("eth_getTransactionByHash", [txhash_hex])
@@ -153,10 +192,12 @@ class EthHTLC:
 
     # ---- JSON-RPC ---------------------------------------------------
     def rpc(self, method: str, params: list):
-        self._rpc_id += 1
+        with self._rpc_id_lock:
+            self._rpc_id += 1
+            rpc_id = self._rpc_id
         res = self._session.post(
             self.rpc_url, timeout=self.timeout,
-            json={"jsonrpc": "2.0", "id": self._rpc_id, "method": method,
+            json={"jsonrpc": "2.0", "id": rpc_id, "method": method,
                   "params": params})
         res.raise_for_status()
         body = res.json()
@@ -221,11 +262,16 @@ class EthHTLC:
         try:
             allowance = self.token_allowance(
                 token_addr, owner, self._lock_spender(token_addr))
+            approve_needed = allowance < int(amount_units)
+            reset_needed = 0 < allowance < int(amount_units)
         except Exception:
-            allowance = 0
-        if allowance < int(amount_units):
+            # No approval is sent here; assume the worst case (reset plus
+            # approve) so the bound never understates the lock cost. The
+            # lock itself fails closed if the allowance cannot be read.
+            approve_needed = reset_needed = True
+        if approve_needed:
             units += 120_000  # approve gas limit plus buffer
-            if allowance > 0:
+            if reset_needed:
                 units += 120_000  # reset to zero first (USDT rule)
         return self.fee_upper_bound(units)
 
@@ -234,11 +280,11 @@ class EthHTLC:
         return self.fee_upper_bound(400_000)
 
     # ---- contract reads --------------------------------------------
-    def get_swap(self, hashlock_hex: str) -> EthSwap:
+    def _get_swap_at(self, hashlock_hex: str, block_tag) -> EthSwap:
         data = selector(GET_SWAP) + abi_encode(
             ["bytes32"], [bytes.fromhex(hashlock_hex.removeprefix("0x"))])
         raw = self.rpc("eth_call", [{"to": self.contract, "data": "0x" + data.hex()},
-                                    "latest"])
+                                    block_tag])
         values = abi_decode(
             ["address", "address", "address", "uint256", "uint256", "uint8",
              "bytes32"], bytes.fromhex(raw.removeprefix("0x")))
@@ -247,6 +293,104 @@ class EthHTLC:
             amount=int(values[3]), timeout=int(values[4]),
             status=STATUS_NAMES.get(int(values[5]), "unknown"),
             preimage="0x" + bytes(values[6]).hex())
+
+    def _lock_tx_block(self, hashlock_hex: str,
+                       lock_tx: str | None) -> int | None:
+        """Block of the lock tx for this hashlock, or None if not mined.
+
+        A supplied lock_tx is verified to be a lock call to this contract
+        carrying this hashlock, so an unrelated old tx cannot fake depth
+        for a fresh lock. Without one, recent blocks are scanned (the
+        result is cached). Raises on a mismatched supplied tx.
+        """
+        key = str(hashlock_hex).lower().removeprefix("0x")
+        cached = self._lock_block_cache.get(key)
+        if cached is not None and not lock_tx:
+            return cached
+        if lock_tx:
+            tx_hash = lock_tx
+        else:
+            head = self.block_number()
+            miss = self._lock_scan_miss.get(key)
+            if miss is not None and head - miss < 32:
+                return None
+            tx_hash = self.find_lock_tx(hashlock_hex)
+            if not tx_hash:
+                self._lock_scan_miss[key] = head
+                return None
+        tx = self.get_transaction(tx_hash)
+        if not isinstance(tx, dict):
+            if lock_tx:
+                raise RuntimeError("ETH lock transaction not found")
+            return None
+        if str(tx.get("to") or "").lower() != self.contract.lower():
+            raise RuntimeError(
+                "ETH lock transaction is not for the HTLC contract")
+        data = str(tx.get("input") or tx.get("data") or "").lower()
+        selectors = ("0x" + selector(LOCK_NATIVE).hex(),
+                     "0x" + selector(LOCK_TOKEN).hex())
+        if not data.startswith(selectors) or data[10:74] != key:
+            raise RuntimeError(
+                "ETH lock transaction does not match this hashlock")
+        block = tx.get("blockNumber")
+        if block is None:
+            return None
+        block_number = int(block, 16) if isinstance(block, str) \
+            else int(block)
+        self._lock_block_cache[key] = block_number
+        return block_number
+
+    def get_swap(self, hashlock_hex: str,
+                 lock_tx: str | None = None) -> EthSwap:
+        """Swap state, with confirmation depth enforced on open locks.
+
+        An open lock with fewer than ``self.confirmations`` confirmations
+        (lock tx block vs current head) is reported as "pending", not
+        "open", so no caller locks a counterleg or reveals a secret
+        against a lock a reorg could still erase. Depth is proven by the
+        lock tx block when known, else by the lock already being open at
+        the confirmed height head-(confirmations-1), else by scanning for
+        the lock tx. Anything undeterminable fails closed as "pending".
+        Terminal claimed/refunded states are reported as-is (the secret is
+        already revealed; settlement must not wait), with depth reported
+        when known. With confirmations <= 1 (devnet) no extra RPCs are
+        made.
+        """
+        swap = self._get_swap_at(hashlock_hex, "latest")
+        need = max(1, int(self.confirmations))
+        if swap.status != "open" or need <= 1:
+            if swap.status != "none" and need <= 1:
+                swap.confirmations = 1
+            return swap
+        head = self.block_number()
+        depth = None
+        block_number = None
+        if lock_tx:
+            block_number = self._lock_tx_block(hashlock_hex, lock_tx)
+            if block_number is not None:
+                depth = head - block_number + 1
+        else:
+            confirmed_height = head - need + 1
+            if confirmed_height >= 0:
+                try:
+                    at_depth = self._get_swap_at(
+                        hashlock_hex, hex(confirmed_height))
+                except Exception:
+                    at_depth = None
+                if at_depth is not None and at_depth.status == "open" and \
+                        at_depth.initiator.lower() == swap.initiator.lower() \
+                        and int(at_depth.amount) == int(swap.amount) \
+                        and int(at_depth.timeout) == int(swap.timeout):
+                    depth = need  # at least the required depth
+            if depth is None:
+                block_number = self._lock_tx_block(hashlock_hex, None)
+                if block_number is not None:
+                    depth = head - block_number + 1
+        swap.confirmations = depth
+        swap.block_number = block_number
+        if depth is None or depth < need:
+            swap.status = "pending"
+        return swap
 
     # ---- writes -----------------------------------------------------
     def _send(self, key, data: bytes, value: int = 0,
@@ -257,51 +401,63 @@ class EthHTLC:
                            "data": "0x" + data.hex(), "value": hex(value)}
         estimate = int(self.rpc("eth_estimateGas", [tx_for_estimate]), 16)
         gas_limit = estimate + gas_buffer
-        nonce = int(self.rpc("eth_getTransactionCount",
-                             [key.address, "pending"]), 16)
         gas_price = int(self.rpc("eth_gasPrice", []), 16)
         priority = min(max(gas_price // 2, 1), 2 * 10 ** 9)
         max_fee = gas_price * 2 + priority
-        tx = {
-            "type": 2,
-            "chainId": self.chain_id,
-            "nonce": nonce,
-            "to": target,
-            "value": value,
-            "gas": gas_limit,
-            "maxFeePerGas": max_fee,
-            "maxPriorityFeePerGas": priority,
-            "data": "0x" + data.hex(),
-        }
-        signed = Account.sign_transaction(tx, key.key)
-        raw = getattr(signed, "raw_transaction", None) or getattr(
-            signed, "rawTransaction", None)
-        raw_hex = "0x" + bytes(raw).hex()
-        local_hash = "0x" + bytes(signed.hash).hex()
-        self._pending_raw[local_hash.lower()] = raw_hex
-        try:
-            sent = self.rpc("eth_sendRawTransaction", [raw_hex])
-        except Exception as exc:
-            # The node may have accepted the tx before the reply was lost.
-            # Keep the signed tx and its hash so the caller can recover it.
-            raise EthTxError(f"ETH send failed: {exc}",
-                             tx_hash=local_hash, raw_hex=raw_hex,
-                             purpose=purpose) from exc
-        tx_hash = str(sent or local_hash)
-        self._pending_raw[tx_hash.lower()] = raw_hex
-        return tx_hash
+        # Critical section (H4): reserve the nonce, sign and broadcast
+        # under the send lock so concurrent swaps from one key get unique,
+        # in-order nonces. The receipt wait (_confirm) is outside it.
+        with self._send_lock:
+            pending = int(self.rpc("eth_getTransactionCount",
+                                   [key.address, "pending"]), 16)
+            addr = str(key.address).lower()
+            nonce = max(pending, self._next_nonce.get(addr, 0))
+            # Reserve before broadcast: a lost reply does not prove the
+            # node dropped the tx, and its nonce must not be reused.
+            self._next_nonce[addr] = nonce + 1
+            tx = {
+                "type": 2,
+                "chainId": self.chain_id,
+                "nonce": nonce,
+                "to": target,
+                "value": value,
+                "gas": gas_limit,
+                "maxFeePerGas": max_fee,
+                "maxPriorityFeePerGas": priority,
+                "data": "0x" + data.hex(),
+            }
+            signed = Account.sign_transaction(tx, key.key)
+            raw = getattr(signed, "raw_transaction", None) or getattr(
+                signed, "rawTransaction", None)
+            raw_hex = "0x" + bytes(raw).hex()
+            local_hash = "0x" + bytes(signed.hash).hex()
+            self._pending_raw[local_hash.lower()] = raw_hex
+            try:
+                sent = self.rpc("eth_sendRawTransaction", [raw_hex])
+            except Exception as exc:
+                # The node may have accepted the tx before the reply was
+                # lost. Keep the signed tx and its hash so the caller can
+                # recover it.
+                raise EthTxError(f"ETH send failed: {exc}",
+                                 tx_hash=local_hash, raw_hex=raw_hex,
+                                 purpose=purpose) from exc
+            tx_hash = str(sent or local_hash)
+            self._pending_raw[tx_hash.lower()] = raw_hex
+            return tx_hash
 
     def _confirm(self, tx_hash: str, purpose: str = "tx") -> str:
         """Wait for an ETH receipt; keep the tx hash on a wait error."""
         try:
             self.wait_receipt(tx_hash)
         except Exception as exc:
+            with self._send_lock:
+                raw_hex = self._pending_raw.get(tx_hash.lower())
             raise EthTxError(
                 f"ETH {purpose} tx {tx_hash} not confirmed: {exc}",
-                tx_hash=tx_hash,
-                raw_hex=self._pending_raw.get(tx_hash.lower()),
+                tx_hash=tx_hash, raw_hex=raw_hex,
                 purpose=purpose) from exc
-        self._pending_raw.pop(tx_hash.lower(), None)
+        with self._send_lock:
+            self._pending_raw.pop(tx_hash.lower(), None)
         return tx_hash
 
     def resend_raw(self, raw_hex: str) -> str | None:
@@ -346,56 +502,70 @@ class EthHTLC:
 
     def lock_native(self, key, hashlock_hex: str, recipient: str,
                     amount_wei: int, timeout_unix: int) -> str:
-        with self._send_lock:
-            data = bytes.fromhex(lock_native_data(
-                hashlock_hex, recipient, timeout_unix).removeprefix("0x"))
-            tx = self._send(key, data, value=int(amount_wei), gas_buffer=50_000,
-                            purpose="lock")
-            return self._confirm(tx, "lock")
+        data = bytes.fromhex(lock_native_data(
+            hashlock_hex, recipient, timeout_unix).removeprefix("0x"))
+        tx = self._send(key, data, value=int(amount_wei), gas_buffer=50_000,
+                        purpose="lock")
+        return self._confirm(tx, "lock")
 
     def approve(self, key, token: str, spender: str,
                 amount_units: int) -> str:
-        with self._send_lock:
-            data = bytes.fromhex(
-                approve_data(spender, int(amount_units)).removeprefix("0x"))
-            tx = self._send(key, data, gas_buffer=50_000, to=token,
-                            purpose="approve")
-            return self._confirm(tx, "approve")
+        data = bytes.fromhex(
+            approve_data(spender, int(amount_units)).removeprefix("0x"))
+        tx = self._send(key, data, gas_buffer=50_000, to=token,
+                        purpose="approve")
+        return self._confirm(tx, "approve")
+
+    def _approval_amounts(self, token: str, owner: str, spender: str,
+                          amount_units: int) -> list[int]:
+        """Approve amounts needed before locking ``amount_units``.
+
+        Exact-amount only: [] if the existing allowance already covers the
+        lock, else [amount_units], preceded by a reset to zero when a
+        smaller nonzero allowance exists (USDT refuses a nonzero-to-nonzero
+        approve change). Fails closed: if the allowance cannot be read,
+        raise instead of approving without knowing the current allowance.
+        """
+        try:
+            allowance = self.token_allowance(token, owner, spender)
+        except Exception as exc:
+            raise RuntimeError(
+                "could not read token allowance; refusing to approve "
+                "or lock") from exc
+        if allowance >= int(amount_units):
+            return []
+        if allowance > 0:
+            return [0, int(amount_units)]
+        return [int(amount_units)]
 
     def lock_token(self, key, hashlock_hex: str, recipient: str, token: str,
                    amount_units: int, timeout_unix: int) -> str:
         token = to_checksum_address(token)
-        with self._send_lock:
-            try:
-                allowance = self.token_allowance(token, key.address,
-                                                self.contract)
-            except Exception:
-                allowance = 0
-            if allowance < int(amount_units):
-                if allowance > 0:
-                    # USDT refuses a nonzero-to-nonzero approve change.
-                    self.approve(key, token, self.contract, 0)
-                self.approve(key, token, self.contract, MAX_TOKEN_APPROVAL)
+        # Per-token lock across allowance/approve/lock-broadcast so exact
+        # approvals cannot race; the lock receipt wait is outside it, and
+        # other tokens/claims/refunds are not blocked (H4).
+        with self._token_lock(key.address, token, self.contract):
+            for amount in self._approval_amounts(
+                    token, key.address, self.contract, amount_units):
+                self.approve(key, token, self.contract, amount)
             data = bytes.fromhex(lock_token_data(
                 hashlock_hex, recipient, token, int(amount_units),
                 timeout_unix).removeprefix("0x"))
             tx = self._send(key, data, gas_buffer=80_000, purpose="lock")
-            return self._confirm(tx, "lock")
+        return self._confirm(tx, "lock")
 
     def claim(self, key, hashlock_hex: str, preimage_hex: str) -> str:
-        with self._send_lock:
-            data = bytes.fromhex(
-                claim_data(hashlock_hex, preimage_hex).removeprefix("0x"))
-            tx = self._send(key, data, gas_buffer=SETTLEMENT_GAS_BUFFER,
-                            purpose="claim")
-            return self._confirm(tx, "claim")
+        data = bytes.fromhex(
+            claim_data(hashlock_hex, preimage_hex).removeprefix("0x"))
+        tx = self._send(key, data, gas_buffer=SETTLEMENT_GAS_BUFFER,
+                        purpose="claim")
+        return self._confirm(tx, "claim")
 
     def refund(self, key, hashlock_hex: str) -> str:
-        with self._send_lock:
-            data = bytes.fromhex(refund_data(hashlock_hex).removeprefix("0x"))
-            tx = self._send(key, data, gas_buffer=SETTLEMENT_GAS_BUFFER,
-                            purpose="refund")
-            return self._confirm(tx, "refund")
+        data = bytes.fromhex(refund_data(hashlock_hex).removeprefix("0x"))
+        tx = self._send(key, data, gas_buffer=SETTLEMENT_GAS_BUFFER,
+                        purpose="refund")
+        return self._confirm(tx, "refund")
 
     # ---- unsigned transactions for a browser wallet ----------------
     def _request(self, data_hex: str, value: int = 0,
@@ -428,23 +598,19 @@ class EthHTLC:
             return self._request(
                 lock_native_data(hashlock_hex, recipient, timeout_unix),
                 amount_units, from_addr=owner, gas_buffer=50_000)
+        if not owner:
+            # Without the owner the allowance cannot be checked; fail
+            # closed rather than emit a blind approval sequence.
+            raise ValueError("owner is required for a token lock request")
+        amounts = self._approval_amounts(token_addr, owner, self.contract,
+                                         amount_units)
         req = self._request(
             lock_token_data(hashlock_hex, recipient, token_addr,
                             int(amount_units), timeout_unix),
             0, from_addr=owner, gas_buffer=100_000)
         req["token"] = token_addr
-        approvals = []
-        try:
-            allowance = (self.token_allowance(token_addr, owner, self.contract)
-                         if owner else 0)
-        except Exception:
-            allowance = 0
-        if allowance < int(amount_units):
-            if allowance > 0:
-                approvals.append(self._approval_request(token_addr, 0))
-            approvals.append(
-                self._approval_request(token_addr, MAX_TOKEN_APPROVAL))
-        req["approvals"] = approvals
+        req["approvals"] = [self._approval_request(token_addr, amount)
+                            for amount in amounts]
         return req
 
     def claim_request(self, hashlock_hex: str, preimage_hex: str,
@@ -535,6 +701,95 @@ def garden_refund_data(order_id_hex: str) -> str:
     return "0x" + data.hex()
 
 
+class GardenRegistryError(RuntimeError):
+    """The Garden order registry is corrupt or could not be persisted.
+
+    Raised instead of silently treating the registry as empty: losing the
+    hashlock -> order mapping can make locked funds unclaimable (H2).
+    """
+
+
+# One lock per registry path, shared by every GardenHTLC instance in this
+# process that points at the same file.
+_REGISTRY_LOCKS_GUARD = threading.Lock()
+_REGISTRY_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _registry_lock_for(path: Path | None) -> threading.RLock:
+    if path is None:
+        return threading.RLock()
+    key = str(path.resolve())
+    with _REGISTRY_LOCKS_GUARD:
+        return _REGISTRY_LOCKS.setdefault(key, threading.RLock())
+
+
+_GARDEN_ENTRY_KEYS = ("order_id", "htlc", "token", "initiator", "redeemer",
+                      "amount", "timelock_blocks")
+
+
+def _validate_registry(data, path) -> dict:
+    if not isinstance(data, dict):
+        raise GardenRegistryError(
+            f"Garden order registry {path} is corrupt: not a JSON object")
+    for key, entry in data.items():
+        if not isinstance(entry, dict) or any(
+                k not in entry for k in _GARDEN_ENTRY_KEYS):
+            raise GardenRegistryError(
+                f"Garden order registry {path} is corrupt: entry "
+                f"{key!r} is missing order fields")
+    return data
+
+
+def _preserve_corrupt_registry(path: Path) -> Path | None:
+    """Copy a corrupt registry aside (0600) for manual recovery."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    for suffix in (".corrupt", ".corrupt-1", ".corrupt-2", ".corrupt-3"):
+        candidate = path.with_name(path.name + suffix)
+        try:
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         0o600)
+        except FileExistsError:
+            continue
+        except OSError:
+            return None
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        return candidate
+    return None
+
+
+def _load_registry(path: Path) -> dict:
+    """Load the registry, failing closed on any corruption (H2).
+
+    A missing file is an empty registry. A present but unreadable/invalid
+    file is preserved as a .corrupt copy and raises: silently starting
+    from {} would orphan every order it held.
+    """
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+        return _validate_registry(data, path)
+    except GardenRegistryError:
+        preserved = _preserve_corrupt_registry(path)
+        raise GardenRegistryError(
+            f"Garden order registry {path} is corrupt; refusing to "
+            f"continue with an empty registry"
+            + (f" (preserved copy: {preserved})" if preserved else ""))
+    except Exception as exc:
+        preserved = _preserve_corrupt_registry(path)
+        raise GardenRegistryError(
+            f"Garden order registry {path} is corrupt ({exc}); refusing "
+            f"to continue with an empty registry"
+            + (f" (preserved copy: {preserved})" if preserved else "")
+        ) from exc
+
+
 class GardenHTLC(EthHTLC):
     """Ethereum leg on Garden Finance's audited per-token HTLC contracts.
 
@@ -559,19 +814,24 @@ class GardenHTLC(EthHTLC):
         self.confirmations = int(confirmations)
         self.timeout = timeout
         self._rpc_id = 0
-        self._session = requests.Session()
+        self._rpc_id_lock = threading.Lock()
+        self._session_local = threading.local()
         self._pending_raw = {}
         self._send_lock = threading.RLock()
+        self._next_nonce: dict[str, int] = {}
+        self._token_locks_guard = threading.Lock()
+        self._token_locks: dict[tuple, threading.RLock] = {}
+        self._lock_block_cache: dict[str, int] = {}
+        self._lock_scan_miss: dict[str, int] = {}
         self.token_htlcs = {
             str(token).lower(): to_checksum_address(htlc)
             for token, htlc in token_htlcs.items() if htlc}
         self.registry_path = Path(registry_path) if registry_path else None
+        self._registry_lock = _registry_lock_for(self.registry_path)
         self.orders = {}
-        if self.registry_path and self.registry_path.exists():
-            try:
-                self.orders = json.loads(self.registry_path.read_text())
-            except Exception:
-                self.orders = {}
+        if self.registry_path:
+            with self._registry_lock:
+                self.orders = _load_registry(self.registry_path)
 
     # ---- local order registry --------------------------------------
     @staticmethod
@@ -579,16 +839,52 @@ class GardenHTLC(EthHTLC):
         return str(hashlock_hex).removeprefix("0x").lower()
 
     def _save_registry(self) -> None:
+        """Persist the registry atomically and durably (H2).
+
+        Write a unique temp file in the same directory (mode 0600 from
+        creation), fsync it, rename over the registry, then fsync the
+        directory. Entries another instance/process wrote to disk since
+        this instance loaded are merged in first, never overwritten away.
+        A corrupt on-disk registry fails closed instead of being replaced.
+        """
         if not self.registry_path:
             return
-        self.registry_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.registry_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.orders, indent=2))
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, self.registry_path)
+        path = self.registry_path
+        with self._registry_lock:
+            merged = _load_registry(path)
+            merged.update(self.orders)
+            self.orders = merged
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(self.orders, indent=2, sort_keys=True)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(path.parent), prefix=path.name + ".",
+                suffix=".tmp")
+            tmp = Path(tmp_name)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, path)
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+                try:
+                    dir_fd = os.open(path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+                except OSError:
+                    pass
+            except BaseException:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                raise
 
     def _htlc_for(self, token: str) -> str:
         addr = str(token or NATIVE_TOKEN).lower()
@@ -617,19 +913,24 @@ class GardenHTLC(EthHTLC):
         order_id = garden_order_id(
             self.chain_id, hashlock_hex, initiator, redeemer,
             timelock_blocks, amount_units, htlc)
-        self.orders[self._key(hashlock_hex)] = {
-            "order_id": order_id, "htlc": htlc,
-            "token": to_checksum_address(token),
-            "initiator": to_checksum_address(initiator),
-            "redeemer": to_checksum_address(redeemer),
-            "amount": int(amount_units),
-            "timelock_blocks": int(timelock_blocks),
-        }
-        self._save_registry()
+        with self._registry_lock:
+            self.orders[self._key(hashlock_hex)] = {
+                "order_id": order_id, "htlc": htlc,
+                "token": to_checksum_address(token),
+                "initiator": to_checksum_address(initiator),
+                "redeemer": to_checksum_address(redeemer),
+                "amount": int(amount_units),
+                "timelock_blocks": int(timelock_blocks),
+            }
+            # Persist before any lock tx is sent: if this raises, no lock
+            # is created without its registry entry.
+            self._save_registry()
         return order_id
 
     def _entry(self, hashlock_hex: str) -> dict | None:
-        return self.orders.get(self._key(hashlock_hex))
+        with self._registry_lock:
+            entry = self.orders.get(self._key(hashlock_hex))
+            return dict(entry) if entry is not None else None
 
     def _read_order(self, entry: dict) -> tuple:
         data = selector(GARDEN_ORDERS) + abi_encode(
@@ -670,7 +971,10 @@ class GardenHTLC(EthHTLC):
         return bool(logs)
 
     # ---- contract reads --------------------------------------------
-    def get_swap(self, hashlock_hex: str) -> EthSwap:
+    def get_swap(self, hashlock_hex: str,
+                 lock_tx: str | None = None) -> EthSwap:
+        # lock_tx is accepted for interface parity; the order's
+        # initiated_at block is the authoritative lock block here.
         zero = "0x" + "0" * 40
         none = EthSwap(initiator=zero, recipient=zero, token=NATIVE_TOKEN,
                        amount=0, timeout=0, status="none",
@@ -701,10 +1005,26 @@ class GardenHTLC(EthHTLC):
                 status = "unknown"
         else:
             status = "open"
+        # Confirmation depth (H1): an open order younger than the
+        # configured depth is "pending", not "open", so no counterleg is
+        # locked and no secret revealed against a reorg-able lock.
+        if status == "open":
+            depth = max(0, latest_num - int(initiated_at) + 1)
+            block_number = int(initiated_at)
+            if int(self.confirmations) > 1 and \
+                    depth < int(self.confirmations):
+                status = "pending"
+        elif int(fulfilled_at) > 0:
+            depth = max(0, latest_num - int(fulfilled_at) + 1)
+            block_number = int(fulfilled_at)
+        else:
+            depth = None
+            block_number = int(initiated_at)
         return EthSwap(
             initiator=initiator, recipient=redeemer, token=entry["token"],
             amount=int(amount), timeout=int(timeout_unix), status=status,
-            preimage=preimage)
+            preimage=preimage, confirmations=depth,
+            block_number=block_number)
 
     # ---- writes -----------------------------------------------------
     def lock_native(self, key, hashlock_hex: str, recipient: str,
@@ -714,25 +1034,25 @@ class GardenHTLC(EthHTLC):
     def lock_token(self, key, hashlock_hex: str, recipient: str, token: str,
                    amount_units: int, timeout_unix: int) -> str:
         token = to_checksum_address(token)
-        with self._send_lock:
-            htlc = self._htlc_for(token)
+        htlc = self._htlc_for(token)
+        # Per-token lock across allowance/approve/lock-broadcast (exact
+        # approvals must not race); receipt wait outside it (H4).
+        with self._token_lock(key.address, token, htlc):
             blocks = self._timelock_blocks(timeout_unix)
+            # Read the allowance before registering, so a failed read
+            # leaves no registry entry for a lock that never happened.
+            amounts = self._approval_amounts(token, key.address, htlc,
+                                             amount_units)
             self._register(hashlock_hex, token, htlc, key.address, recipient,
                            int(amount_units), blocks)
-            try:
-                allowance = self.token_allowance(token, key.address, htlc)
-            except Exception:
-                allowance = 0
-            if allowance < int(amount_units):
-                if allowance > 0:
-                    self.approve(key, token, htlc, 0)
-                self.approve(key, token, htlc, MAX_TOKEN_APPROVAL)
+            for amount in amounts:
+                self.approve(key, token, htlc, amount)
             data = bytes.fromhex(garden_initiate_data(
                 hashlock_hex, recipient, blocks,
                 int(amount_units)).removeprefix("0x"))
             tx = self._send(key, data, gas_buffer=100_000, to=htlc,
                             purpose="lock")
-            return self._confirm(tx, "lock")
+        return self._confirm(tx, "lock")
 
     def _require_entry(self, hashlock_hex: str) -> dict:
         entry = self._entry(hashlock_hex)
@@ -740,7 +1060,8 @@ class GardenHTLC(EthHTLC):
             raise RuntimeError(f"unknown Ethereum swap {hashlock_hex}")
         return entry
 
-    def find_lock_tx(self, hashlock_hex: str) -> str | None:
+    def find_lock_tx(self, hashlock_hex: str,
+                     scan_blocks: int | None = None) -> str | None:
         """Return the tx hash that initiated the registered order.
 
         The order stores the block of the initiate transaction. Look in that
@@ -802,30 +1123,28 @@ class GardenHTLC(EthHTLC):
             raise ValueError("ETH transaction order id does not match")
 
     def claim(self, key, hashlock_hex: str, preimage_hex: str) -> str:
-        with self._send_lock:
-            entry = self._require_entry(hashlock_hex)
-            _i, _r, initiated_at, timelock, _a, _f = \
-                self._require_open_order(entry)
-            if self.block_number() > int(initiated_at) + int(timelock):
-                raise RuntimeError("ETH swap already timed out")
-            data = bytes.fromhex(garden_redeem_data(
-                entry["order_id"], preimage_hex).removeprefix("0x"))
-            tx = self._send(key, data, gas_buffer=SETTLEMENT_GAS_BUFFER,
-                            to=entry["htlc"], purpose="claim")
-            return self._confirm(tx, "claim")
+        entry = self._require_entry(hashlock_hex)
+        _i, _r, initiated_at, timelock, _a, _f = \
+            self._require_open_order(entry)
+        if self.block_number() > int(initiated_at) + int(timelock):
+            raise RuntimeError("ETH swap already timed out")
+        data = bytes.fromhex(garden_redeem_data(
+            entry["order_id"], preimage_hex).removeprefix("0x"))
+        tx = self._send(key, data, gas_buffer=SETTLEMENT_GAS_BUFFER,
+                        to=entry["htlc"], purpose="claim")
+        return self._confirm(tx, "claim")
 
     def refund(self, key, hashlock_hex: str) -> str:
-        with self._send_lock:
-            entry = self._require_entry(hashlock_hex)
-            _i, _r, initiated_at, timelock, _a, _f = \
-                self._require_open_order(entry)
-            if self.block_number() <= int(initiated_at) + int(timelock):
-                raise RuntimeError("ETH refund timeout not reached")
-            data = bytes.fromhex(garden_refund_data(
-                entry["order_id"]).removeprefix("0x"))
-            tx = self._send(key, data, gas_buffer=SETTLEMENT_GAS_BUFFER,
-                            to=entry["htlc"], purpose="refund")
-            return self._confirm(tx, "refund")
+        entry = self._require_entry(hashlock_hex)
+        _i, _r, initiated_at, timelock, _a, _f = \
+            self._require_open_order(entry)
+        if self.block_number() <= int(initiated_at) + int(timelock):
+            raise RuntimeError("ETH refund timeout not reached")
+        data = bytes.fromhex(garden_refund_data(
+            entry["order_id"]).removeprefix("0x"))
+        tx = self._send(key, data, gas_buffer=SETTLEMENT_GAS_BUFFER,
+                        to=entry["htlc"], purpose="refund")
+        return self._confirm(tx, "refund")
 
     # ---- unsigned transactions for a browser wallet ----------------
     def _request_to(self, to_addr: str, data_hex: str,
@@ -854,6 +1173,10 @@ class GardenHTLC(EthHTLC):
         token_addr = to_checksum_address(token)
         htlc = self._htlc_for(token_addr)
         blocks = self._timelock_blocks(timeout_unix)
+        # Read the allowance before registering, so a failed read
+        # leaves no registry entry for a lock that never happened.
+        amounts = self._approval_amounts(token_addr, owner, htlc,
+                                         amount_units)
         self._register(hashlock_hex, token_addr, htlc, owner, recipient,
                        int(amount_units), blocks)
         req = self._request_to(
@@ -861,22 +1184,11 @@ class GardenHTLC(EthHTLC):
                                        int(amount_units)),
             from_addr=owner, gas_buffer=120_000)
         req["token"] = token_addr
-        approvals = []
-        try:
-            allowance = self.token_allowance(token_addr, owner, htlc)
-        except Exception:
-            allowance = 0
-        if allowance < int(amount_units):
-            if allowance > 0:
-                approvals.append({
-                    "to": token_addr,
-                    "data": approve_data(htlc, 0),
-                    "value": "0", "chain_id": self.chain_id})
-            approvals.append({
-                "to": token_addr,
-                "data": approve_data(htlc, MAX_TOKEN_APPROVAL),
-                "value": "0", "chain_id": self.chain_id})
-        req["approvals"] = approvals
+        req["approvals"] = [{
+            "to": token_addr,
+            "data": approve_data(htlc, amount),
+            "value": "0", "chain_id": self.chain_id}
+            for amount in amounts]
         return req
 
     def claim_request(self, hashlock_hex: str, preimage_hex: str,

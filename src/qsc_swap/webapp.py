@@ -2,7 +2,19 @@
 
 Serves a JSON API and a single-page UI. The app holds two local wallets
 (taker and maker) and drives the existing SwapEngine state machine.
-Set QSC_SWAP_PASSWORD to require a login before giving access to /api/*.
+Login is always on. QSC_SWAP_PASSWORD optionally enables a read-only
+password admin login; it must be a strong password (see
+_validate_admin_password) or the app refuses to start.
+
+Production (mainnet) guards, all fail-closed:
+
+* Browser-secret swaps rely on a trusted hash link the maker cannot
+  verify (review C1), so they are refused on mainnet unless the
+  operator explicitly sets QSC_SWAP_ALLOW_TRUSTED_HASH_LINK=1.
+* The app refuses to start on mainnet without a Secure session cookie
+  (QSC_SWAP_COOKIE_SECURE=1, i.e. behind HTTPS; review H11).
+* Every response carries a strict Content-Security-Policy and the
+  usual security headers (review H9); see _content_security_policy.
 """
 from __future__ import annotations
 
@@ -45,12 +57,155 @@ ONE_WEI = Decimal("0.000000000000000001")
 # The minimum swap size in QSC. The maker cannot set a lower value.
 MIN_QSC = Decimal("1000")
 HEX = set("0123456789abcdefABCDEF")
+# A password login is a read-only admin viewer. It is never a taker or the
+# maker, so it must not be able to spend the server wallets; the routes
+# enforce that, and a weak or default password refuses to start at all
+# rather than guarding even the read-only view with a guessable secret.
+MIN_ADMIN_PASSWORD_LENGTH = 16
+_WEAK_ADMIN_PASSWORDS = {
+    "admin", "administrator", "password", "passw0rd", "changeme",
+    "change-me", "change-me-to-a-long-password", "letmein", "default",
+    "secret", "qswap", "qsc-swap", "qsc_swap", "qscswap",
+}
+
+
+def _validate_admin_password(password):
+    """Return the configured admin password, or None when unset.
+
+    Unset disables password login (wallet login still works). A set but
+    weak or default password fails closed: create_app raises instead of
+    running with a guessable admin credential.
+    """
+    if password is None:
+        return None
+    if (not isinstance(password, str)
+            or len(password) < MIN_ADMIN_PASSWORD_LENGTH
+            or password.strip().lower() in _WEAK_ADMIN_PASSWORDS
+            or len(set(password)) < 6
+            or password.isdigit()):
+        raise ValueError(
+            "QSC_SWAP_PASSWORD must be a strong password of at least "
+            f"{MIN_ADMIN_PASSWORD_LENGTH} characters, or be left unset "
+            "to disable password login")
+    return password
 
 
 class ApiError(Exception):
     def __init__(self, message: str, status: int = 400):
         super().__init__(message)
         self.status = status
+
+
+ALLOW_TRUSTED_HASH_LINK_ENV = "QSC_SWAP_ALLOW_TRUSTED_HASH_LINK"
+
+
+def _is_production_profile(cfg) -> bool:
+    """True for the mainnet profile (real funds), False for test nets.
+
+    The profile is known from the loaded NetworkConfig: its name
+    (``mainnet`` in config/networks.json, selected with
+    QSC_SWAP_NETWORK / --network) and its Ethereum chain id. Chain id
+    1 counts as production even under a renamed profile, so copying
+    the mainnet profile cannot quietly drop the guards below. The
+    sepolia and devnet profiles (chain id 11155111) are unaffected.
+    """
+    name = str(getattr(cfg, "name", "") or "").strip().lower()
+    try:
+        chain_id = int(getattr(cfg, "eth_chain_id", 0) or 0)
+    except (TypeError, ValueError):
+        chain_id = 0
+    return name == "mainnet" or chain_id == 1
+
+
+def _trusted_hash_link_opt_in() -> bool:
+    """Explicit operator opt-in to trusted hash links; only ``1`` counts."""
+    return os.environ.get(ALLOW_TRUSTED_HASH_LINK_ENV) == "1"
+
+
+def _rpc_origin(url) -> str:
+    """Origin (scheme://host[:port]) of the ETH RPC URL, or "".
+
+    The browser app wallet talks JSON-RPC directly to cfg.eth_rpc
+    (ethRpcProvider in web/app.js), so the CSP connect-src must allow
+    that one origin. Only the origin is emitted: any path or query
+    (which may carry a provider API key) is dropped, and anything
+    that is not a plain http(s)/ws(s) URL with a sane host is omitted
+    rather than copied into a response header.
+    """
+    try:
+        parts = urllib.parse.urlsplit(str(url or ""))
+        port = parts.port
+    except ValueError:
+        return ""
+    if parts.scheme not in ("http", "https", "ws", "wss"):
+        return ""
+    host = (parts.hostname or "").lower()
+    if not host or not re.fullmatch(r"[a-z0-9._\-]+|:[0-9a-f:]+", host):
+        return ""
+    if ":" in host:  # IPv6 literal
+        host = f"[{host}]"
+    return f"{parts.scheme}://{host}" + (f":{port}" if port else "")
+
+
+def _content_security_policy(cfg, *, https_mode: bool) -> str:
+    """Strict CSP for the wallet page (review H9).
+
+    web/index.html and the first-party scripts use no inline script
+    or style (all scripts/styles are same-origin files, including
+    the dynamically loaded /vendor/coinbase_wallet.js), so neither
+    'unsafe-inline' nor 'unsafe-eval' is needed. The allowances
+    beyond 'self' are each load-bearing:
+
+    * script-src 'wasm-unsafe-eval': the vendored post-quantum
+      signing bundles may compile WebAssembly; this permits WASM
+      compilation only, not eval() of strings.
+    * connect-src <rpc origin>: the browser app wallet's direct
+      JSON-RPC calls (see _rpc_origin). Everything else the page
+      fetches is same-origin /api/.
+    * frame-src cbwallet:: app.js probes for the Coinbase Wallet
+      app with a hidden cbwallet:// iframe. Wallet popups and
+      top-level app links are navigations, not governed by CSP.
+    * worker-src/img-src/font-src data:/blob:: only reachable from
+      the page's own same-origin scripts (no inline script can run
+      to create them); kept so vendored bundles that spawn workers
+      or render data-URI icons do not break.
+
+    upgrade-insecure-requests is added only in HTTPS mode so local
+    http development keeps working.
+    """
+    connect = "'self'"
+    rpc_origin = _rpc_origin(getattr(cfg, "eth_rpc", ""))
+    if rpc_origin:
+        connect += f" {rpc_origin}"
+    directives = [
+        "default-src 'none'",
+        "script-src 'self' 'wasm-unsafe-eval'",
+        "style-src 'self'",
+        "img-src 'self' data: blob:",
+        "font-src 'self' data:",
+        f"connect-src {connect}",
+        "frame-src cbwallet:",
+        "worker-src 'self' blob:",
+        "media-src 'none'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        # Every form in the UI is JS-handled with preventDefault();
+        # 'none' also stops a credential form degrading to a GET
+        # submission if its script failed to load.
+        "form-action 'none'",
+        "frame-ancestors 'none'",
+    ]
+    if https_mode:
+        directives.append("upgrade-insecure-requests")
+    return "; ".join(directives)
+
+
+# Sent on every response; see the after_request hook in create_app.
+_PERMISSIONS_POLICY = (
+    "accelerometer=(), bluetooth=(), camera=(), display-capture=(), "
+    "geolocation=(), gyroscope=(), hid=(), magnetometer=(), "
+    "microphone=(), midi=(), payment=(), serial=(), usb=(), "
+    "clipboard-write=(self)")
 
 
 COINBASE_DAPP_LINK = "https://go.cb-w.com/dapp?cb_url="
@@ -169,8 +324,35 @@ STATUS_LABEL = {"open": "Waiting for maker", "in_progress": "In progress",
 class SwapApp:
     def __init__(self, cfg, state_dir, taker_qsc, taker_eth, maker_qsc,
                  maker_eth, qsc=None, eth=None, settings=None,
-                 devnet_dir=None):
+                 devnet_dir=None, allow_trusted_hash_link=None):
         self.cfg = cfg
+        # C1 guard: a browser taker supplies only the two hashlocks of
+        # its secret, and post-fork (QSC Keccak-512 vs ETH SHA-256)
+        # the maker cannot verify they share one secret. Accepting
+        # such a swap trusts the taker not to lock the two legs under
+        # different secrets and drain the maker. On mainnet that is
+        # refused unless the operator explicitly opted in with
+        # QSC_SWAP_ALLOW_TRUSTED_HASH_LINK=1 (trusted/capped takers
+        # only). Sepolia/devnet are unaffected. An explicit argument
+        # wins over the environment (tests use it).
+        self.production = _is_production_profile(cfg)
+        self.allow_trusted_hash_link = (
+            _trusted_hash_link_opt_in()
+            if allow_trusted_hash_link is None
+            else bool(allow_trusted_hash_link))
+        if self.production and self.allow_trusted_hash_link:
+            log.warning(
+                "*** WARNING: %s=1 on mainnet: browser-secret swaps "
+                "will be accepted on a TRUSTED hash link the maker "
+                "cannot verify. A taker can lock the two legs under "
+                "different secrets, claim the maker's leg and refund "
+                "its own. Only run this for trusted, capped takers. ***",
+                ALLOW_TRUSTED_HASH_LINK_ENV)
+        elif self.production:
+            log.warning(
+                "mainnet: browser-secret swaps are disabled (trusted "
+                "hash link cannot be verified); set %s=1 only for "
+                "trusted, capped takers", ALLOW_TRUSTED_HASH_LINK_ENV)
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.taker_qsc = taker_qsc
@@ -205,13 +387,34 @@ class SwapApp:
         # small (a post-quantum public key can be several kilobytes).
         self.challenges = {}
         self.sessions = {}
-        # A password login is an admin role only; it is not a maker or a taker.
+        # A password login is a read-only admin viewer only; it is not a
+        # maker or a taker and cannot spend the server wallets.
         self.auth_on = True
         self.quotes = {}
         self._quote = None
         self.devnet_dir = Path(devnet_dir) if devnet_dir else None
         self.settings_path = self.state_dir / "settings.json"
         self.settings = self._load_settings(settings)
+
+    @property
+    def browser_secret_swaps_enabled(self) -> bool:
+        """Whether browser-secret (trusted hash link) swaps may run."""
+        return not self.production or self.allow_trusted_hash_link
+
+    def _check_trusted_hash_link_allowed(self, browser_secret: bool):
+        """Fail closed on mainnet for unverifiable browser hashlocks.
+
+        Server-generated secrets are exempt: the server made both
+        hashes from one secret, so the link is real, not trusted.
+        """
+        if browser_secret and not self.browser_secret_swaps_enabled:
+            raise ApiError(
+                "browser-secret swaps are disabled on mainnet: the "
+                "maker cannot verify that the ETH and QSC hashlocks "
+                "share one secret, so accepting could drain the "
+                "maker. The operator can set "
+                f"{ALLOW_TRUSTED_HASH_LINK_ENV}=1 only for trusted, "
+                "capped takers.", 403)
 
     def _swap_lock(self, swap_id: str) -> threading.RLock:
         with self._swap_locks_guard:
@@ -524,12 +727,14 @@ class SwapApp:
         return out
 
     # ---- read models -------------------------------------------------
-    def status(self, user=None) -> dict:
+    def status(self, user=None, admin=False) -> dict:
         # Read-only: RPC calls run without the global lock.
         with nullcontext():
             out = {
                 "network": self.cfg.name,
                 "devnet": self.devnet_dir is not None,
+                "browser_secret_swaps_enabled":
+                    self.browser_secret_swaps_enabled,
                 "settings": dict(self.settings),
                 "quote": self.quote(),
                 "eth_assets": self._eth_assets(),
@@ -559,9 +764,12 @@ class SwapApp:
             except Exception as exc:
                 out["errors"].append(f"ETH RPC: {exc}")
             maker_user = self.is_maker(user)
+            # The read-only password admin may view both server wallets,
+            # but is not the maker (is_maker below stays wallet-based).
+            can_view_maker = maker_user or admin
             for role, qk, ek in (("taker", self.taker_qsc, self.taker_eth),
                                  ("maker", self.maker_qsc, self.maker_eth)):
-                if role == "maker" and not maker_user:
+                if role == "maker" and not can_view_maker:
                     # Other users do not see the maker wallet details.
                     continue
                 w = {"qsc": qk.qaddress, "qsc_hex": qk.address.hex(),
@@ -599,12 +807,15 @@ class SwapApp:
                                 "qsc_hex": user["qsc"],
                                 "scheme": user["scheme"]}
             out["is_maker"] = maker_user
+            out["is_admin"] = bool(admin)
             return out
 
-    def list_views(self, user=None) -> list:
+    def list_views(self, user=None, admin=False) -> list:
         # Read-only: no global lock, so a slow RPC cannot block writes.
         now = time.time()
-        maker = self.is_maker(user)
+        # The password admin views every swap, like the maker, but the
+        # write routes reject it; viewing is all it can do.
+        maker = self.is_maker(user) or admin
         height = self._qsc_height()
         tmap = {r.id: r for r in self.taker.store.list()}
         mmap = {r.id: r for r in self.maker.store.list()}
@@ -619,12 +830,13 @@ class SwapApp:
         views.sort(key=lambda v: -v["created_at"])
         return views
 
-    def get_view(self, swap_id: str, user=None) -> dict:
+    def get_view(self, swap_id: str, user=None, admin=False) -> dict:
         t = self._load(self.taker.store, swap_id)
         m = self._load(self.maker.store, swap_id)
         if t is None and m is None:
             raise ApiError("swap not found", 404)
-        if not self.is_maker(user) and (t is None or not self._owns(t, user)):
+        if (not self.is_maker(user) and not admin
+                and (t is None or not self._owns(t, user))):
             # Do not disclose that another user's swap exists.
             raise ApiError("swap not found", 404)
         v = self._view(t, m, time.time(), self._qsc_height())
@@ -900,6 +1112,15 @@ class SwapApp:
 
     # ---- actions -----------------------------------------------------
     def _accept_locked(self, t):
+        # Last line of defence before the maker locks real funds
+        # (also covers orders created before the guard, and the
+        # auto-accept worker). An empty secret_hex means the taker
+        # supplied only hashlocks from the browser: the secret is
+        # stored server-side only when the taker later claims, which
+        # is after the maker has locked. Server-generated orders
+        # carry secret_hex from creation and are genuinely linked.
+        self._check_trusted_hash_link_allowed(
+            browser_secret=not getattr(t, "secret_hex", ""))
         symbol, label, _dec = self._rec_asset(t)
         # Re-check the maker fees at accept time: balances can change after
         # the order was created, and the worker auto-accepts without a user.
@@ -935,9 +1156,23 @@ class SwapApp:
             trusted_hash_link=True, expected_rate=sell)
 
     def create_swap(self, body: dict, user=None) -> dict:
+        if user is None and self.auth_on:
+            # With login on, only a QSC wallet user may create a swap.
+            # A password admin session has no wallet user, and falling
+            # through here would lock funds from the server taker wallet.
+            # (Login-off local mode keeps the server-wallet flow.)
+            raise ApiError("log in with a QSC wallet to create a swap; "
+                           "the password admin is read-only", 403)
         direction = body.get("direction")
         if direction not in ("eth_to_qsc", "qsc_to_eth"):
             raise ApiError("unknown swap direction")
+        # Refuse before any quote/balance work and, crucially, before
+        # the taker locks its leg: on mainnet a browser-secret order
+        # would otherwise strand the taker's lock until its refund
+        # timeout because the maker must not accept it (see
+        # _accept_locked).
+        if body.get("hash_eth") or body.get("hash_qsc"):
+            self._check_trusted_hash_link_allowed(browser_secret=True)
         taker_eth = body.get("taker_eth")
         if taker_eth is not None:
             taker_eth = str(taker_eth).strip()
@@ -1773,9 +2008,26 @@ def _wallet_identity(body: dict) -> dict:
 def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
                *, qsc=None, eth=None, settings=None, devnet_dir=None,
                start_worker=True, worker_interval=2.0, password=None,
-               session_secret=None, cookie_secure=False, require_login=True):
+               session_secret=None, cookie_secure=False, require_login=True,
+               allow_trusted_hash_link=None):
+    # Fail closed before touching any state: a weak/default admin
+    # password must not run at all. Unset disables password login.
+    password = _validate_admin_password(password)
+    if _is_production_profile(cfg) and not cookie_secure:
+        # H11: on mainnet the wallet page itself must not be
+        # MITM-able over plain HTTP. A Secure session cookie is the
+        # operator's declaration that the app is behind HTTPS (see
+        # deploy/nginx-qsc-swap.conf); without it, refuse to start
+        # rather than serve a mainnet wallet insecurely. Sepolia and
+        # devnet development over http://127.0.0.1 is unaffected.
+        raise ValueError(
+            "mainnet requires HTTPS: set QSC_SWAP_COOKIE_SECURE=1 "
+            "(and serve the app behind TLS, see "
+            "deploy/nginx-qsc-swap.conf); refusing to start a "
+            "mainnet wallet with an insecure session cookie")
     core = SwapApp(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
-                   qsc=qsc, eth=eth, settings=settings, devnet_dir=devnet_dir)
+                   qsc=qsc, eth=eth, settings=settings, devnet_dir=devnet_dir,
+                   allow_trusted_hash_link=allow_trusted_hash_link)
     app = Flask(__name__, static_folder=None)
     app.config["JSON_SORT_KEYS"] = False
     app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
@@ -1806,7 +2058,24 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
         return core.get_session(sid)
 
     def is_admin():
-        return session.get("role") == "admin"
+        """True only for a password login: a read-only admin viewer."""
+        return (bool(session.get("auth"))
+                and session.get("login_kind") == "password"
+                and session.get("role") == "admin")
+
+    def _admin_read_only():
+        """403 for password-admin writes, or None for other sessions.
+
+        Every action that can spend a server wallet (creating a swap,
+        accept/settle from the maker wallet, claim/refund/cancel/submit
+        for the taker, settings that reprice the maker, dev funding)
+        goes through this check; the admin may only view.
+        """
+        if is_admin():
+            return jsonify({"error": "the password admin is read-only; "
+                                     "log in with a QSC wallet for "
+                                     "this action"}), 403
+        return None
 
     def is_loopback():
         addr = request.remote_addr or ""
@@ -1847,8 +2116,35 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
             wallet_attempts[key] = (first, count + 1)
         return False
 
+    # H9: security headers on every response (page, scripts, API,
+    # errors), not just the HTML. The page holds plaintext keys and
+    # swap secrets in browser storage, so script injection and
+    # framing must be as hard as the UI allows. CSP is precomputed
+    # for both modes; HSTS/upgrade-insecure-requests only apply when
+    # the deployment is HTTPS (Secure cookie configured, a direct
+    # TLS request, or the TLS proxy's X-Forwarded-Proto).
+    _csp_http = _content_security_policy(cfg, https_mode=False)
+    _csp_https = _content_security_policy(cfg, https_mode=True)
+
     @app.after_request
-    def _no_store_api(resp):
+    def _security_headers(resp):
+        forwarded = (request.headers.get("X-Forwarded-Proto") or "")
+        https_mode = bool(cookie_secure or request.is_secure
+                          or forwarded.split(",")[0].strip() == "https")
+        resp.headers["Content-Security-Policy"] = (
+            _csp_https if https_mode else _csp_http)
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["Permissions-Policy"] = _PERMISSIONS_POLICY
+        # same-origin-allow-popups (not same-origin): the Coinbase
+        # Wallet SDK talks to its popup via window.opener/postMessage.
+        resp.headers["Cross-Origin-Opener-Policy"] = \
+            "same-origin-allow-popups"
+        resp.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+        if https_mode:
+            resp.headers["Strict-Transport-Security"] = \
+                "max-age=31536000; includeSubDomains"
         if request.path.startswith("/api/"):
             resp.headers["Cache-Control"] = "no-store"
         return resp
@@ -1912,11 +2208,16 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
     @app.post("/api/login")
     def api_login():
         body = request.get_json(silent=True) or {}
-        if password and body.get("password") is not None \
+        if body.get("password") is not None \
                 and not body.get("signature"):
             if _rate_limited("password", 10, 900.0):
                 return jsonify({"error":
                                 "too many login attempts; try again later"}), 429
+            if not password:
+                # No password configured: password login is disabled,
+                # never a fallback that any password can satisfy.
+                return jsonify({"error":
+                                "password login is not enabled"}), 401
             given = str(body.get("password") or "")
             if hmac.compare_digest(given.encode(), password.encode()):
                 old = session.get("sid")
@@ -2056,26 +2357,34 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
     @app.get("/api/status")
     def api_status():
         def status_with_auth():
-            out = core.status(current_user())
+            out = core.status(current_user(), admin=is_admin())
             out["auth"] = auth_on
             return out
         return run(status_with_auth)
 
     @app.get("/api/swaps")
     def api_swaps():
-        return run(lambda: core.list_views(current_user()))
+        return run(lambda: core.list_views(current_user(),
+                                           admin=is_admin()))
 
     @app.post("/api/swaps")
     def api_create_swap():
+        denied = _admin_read_only()
+        if denied is not None:
+            return denied
         return run(lambda: core.create_swap(
             request.get_json(silent=True) or {}, current_user()))
 
     @app.get("/api/swaps/<swap_id>")
     def api_swap(swap_id):
-        return run(lambda: core.get_view(swap_id, current_user()))
+        return run(lambda: core.get_view(swap_id, current_user(),
+                                         admin=is_admin()))
 
     @app.post("/api/swaps/<swap_id>/<action>")
     def api_action(swap_id, action):
+        denied = _admin_read_only()
+        if denied is not None:
+            return denied
         user = current_user()
         if action in ("accept", "settle") and not core.is_maker(user):
             return jsonify({"error": "maker only"}), 403
@@ -2093,11 +2402,17 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
 
     @app.post("/api/swaps/<swap_id>/submitted")
     def api_submitted(swap_id):
+        denied = _admin_read_only()
+        if denied is not None:
+            return denied
         return run(lambda: core.submitted(
             swap_id, request.get_json(silent=True) or {}, current_user()))
 
     @app.post("/api/settings")
     def api_settings():
+        denied = _admin_read_only()
+        if denied is not None:
+            return denied
         if not core.is_maker(current_user()):
             return jsonify({"error": "maker only"}), 403
         return run(lambda: {"settings": core.update_settings(
@@ -2105,6 +2420,9 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
 
     @app.post("/api/dev/fund")
     def api_fund():
+        denied = _admin_read_only()
+        if denied is not None:
+            return denied
         if not (core.is_maker(current_user()) or is_loopback()):
             return jsonify({"error": "maker or local only"}), 403
         return run(core.dev_fund)
@@ -2181,7 +2499,8 @@ def main(argv=None) -> int:
     overrides = {"auto_accept": False} if args.no_auto_maker else None
     app = create_app(cfg, args.state_dir, tq, te, mq, me,
                      settings=overrides, devnet_dir=args.devnet_dir,
-                     password=password, cookie_secure=cookie_secure)
+                     password=password, cookie_secure=cookie_secure,
+                     allow_trusted_hash_link=_trusted_hash_link_opt_in())
     print(f"QSC <-> ETH swap app: http://{args.host}:{args.port} "
           f"(network {cfg.name}, login on)", flush=True)
     app.run(host=args.host, port=args.port, threaded=True, use_reloader=False)
@@ -2202,7 +2521,8 @@ def create_app_from_env():
     tq, te, mq, me = load_or_create_keys(state_dir)
     return create_app(cfg, state_dir, tq, te, mq, me,
                       password=env.get("QSC_SWAP_PASSWORD") or None,
-                      cookie_secure=env.get("QSC_SWAP_COOKIE_SECURE") == "1")
+                      cookie_secure=env.get("QSC_SWAP_COOKIE_SECURE") == "1",
+                      allow_trusted_hash_link=_trusted_hash_link_opt_in())
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ from qsc.generated import qsc_pb2
 
 from qsc_swap.crypto import keccak512_bytes, sha256_bytes
 from qsc_swap.eth_side import EthSwap
-from qsc_swap.qsc_side import QscLockInfo
+from qsc_swap.qsc_side import QscCreateLock, QscLockInfo
 
 
 class Clock:
@@ -63,6 +63,13 @@ class FakeQsc:
         self._seq = 0
         self._pending = {}
         self._prep_seq = 0
+        # Opt-in: existing webapp tests model a node index that does not
+        # show the lock yet and monkeypatch find_create_lock_tx themselves.
+        self.find_locks = False
+        # Confirmation depth required before a lock reads as open /
+        # fetchable (H1). Locks are deep by default; tests set a lock's
+        # "confirmations" (or this) to model a shallow counterparty lock.
+        self.required_confirmations = 1
 
     def height(self):
         return self.height_value
@@ -100,16 +107,46 @@ class FakeQsc:
             "amount": int(amount), "unlock_height": int(unlock_height),
             "refund_height": int(refund_height),
             "secret_hash": bytes(secret_hash), "status": "open",
+            "escrow": b"\x07" * 64, "confirmations": 100,
+            "spend_confirmations": 100,
             "hash_at_height": self.height_value + 1, "secret_hex": None,
         }
-        record = qsc_pb2.TimelockRecord(
-            timelock=bytes.fromhex(lock_id), sender=key.address,
-            beneficiary=bytes(beneficiary), escrow=b"\x07" * 64,
-            amount=int(amount), unlock_height=int(unlock_height),
-            refund_height=int(refund_height), secret_hash=bytes(secret_hash))
         self.txs.append(lock_id)
-        return lock_id, base64.b64encode(
+        return lock_id, self._record_b64(lock_id)
+
+    def _record_b64(self, lock_id):
+        lock = self.locks[lock_id]
+        record = qsc_pb2.TimelockRecord(
+            timelock=bytes.fromhex(lock_id), sender=lock["sender"],
+            beneficiary=lock["beneficiary"], escrow=lock["escrow"],
+            amount=int(lock["amount"]),
+            unlock_height=int(lock["unlock_height"]),
+            refund_height=int(lock["refund_height"]),
+            secret_hash=lock["secret_hash"])
+        return base64.b64encode(
             record.SerializeToString(deterministic=True)).decode("ascii")
+
+    def fetch_create_lock(self, lock_id_hex):
+        """On-chain truth: built from self.locks, not from any blob."""
+        lock = self.locks.get(str(lock_id_hex).lower())
+        if lock is None or int(lock.get("confirmations", 100)) < max(
+                1, int(self.required_confirmations)):
+            return None
+        return QscCreateLock(record_b64=self._record_b64(
+                                 str(lock_id_hex).lower()),
+                             confirmations=int(lock.get("confirmations", 100)),
+                             block_number=11)
+
+    def find_create_lock_tx(self, sender, beneficiary, amount, secret_hash):
+        if not self.find_locks:
+            return None
+        for lock_id, lock in self.locks.items():
+            if (bytes(lock["sender"]) == bytes(sender)
+                    and bytes(lock["beneficiary"]) == bytes(beneficiary)
+                    and int(lock["amount"]) == int(amount)
+                    and bytes(lock["secret_hash"]) == bytes(secret_hash)):
+                return lock_id, self._record_b64(lock_id)
+        return None
 
     def claim_lock(self, key, lock_id_hex, record_b64, secret, fee=0):
         lock = self.locks[lock_id_hex]
@@ -192,7 +229,15 @@ class FakeQsc:
         lock = self.locks.get(lock_id_hex)
         if lock is None:
             return QscLockInfo("unknown", 0)
-        return QscLockInfo(lock["status"], 11, lock.get("secret_hex"))
+        depth = int(lock.get("confirmations", 100))
+        if depth < max(1, int(self.required_confirmations)):
+            return QscLockInfo("pending", 11, confirmations=depth)
+        if lock["status"] in ("claimed", "refunded"):
+            return QscLockInfo(
+                lock["status"], 11, lock.get("secret_hex"),
+                confirmations=int(lock.get("spend_confirmations", 100)))
+        return QscLockInfo(lock["status"], 11, lock.get("secret_hex"),
+                           confirmations=depth)
 
 
 class FakeEth:
@@ -205,6 +250,11 @@ class FakeEth:
         self.settlement_fee = 0
         self.tx_info = {}
         self._seq = 0
+        # Confirmation depth required before an open lock reads as open
+        # (H1); swaps are deep by default, tests lower a swap's
+        # "confirmations" to model a shallow counterparty lock.
+        self.required_confirmations = 1
+        self.confirmations = 1
 
     def balance(self, address):
         return int(self.eth_balances.get(str(address).lower(), 10 ** 19))
@@ -228,8 +278,11 @@ class FakeEth:
             "token": "0x" + "0" * 40,
             "amount": int(amount_wei), "timeout": int(timeout_unix),
             "status": "open", "preimage": "0x" + "0" * 64,
+            "confirmations": 100,
         }
-        return self._next_id()
+        tx = self._next_id()
+        self.swaps[hashlock_hex]["lock_tx"] = tx
+        return tx
 
     def lock_token(self, key, hashlock_hex, recipient, token, amount_units,
                    timeout_unix):
@@ -239,17 +292,29 @@ class FakeEth:
             "initiator": key.address, "recipient": recipient,
             "token": token, "amount": int(amount_units),
             "timeout": int(timeout_unix), "status": "open",
-            "preimage": "0x" + "0" * 64,
+            "preimage": "0x" + "0" * 64, "confirmations": 100,
         }
-        return self._next_id()
+        tx = self._next_id()
+        self.swaps[hashlock_hex]["lock_tx"] = tx
+        return tx
 
-    def get_swap(self, hashlock_hex):
+    def find_lock_tx(self, hashlock_hex):
+        swap = self.swaps.get(hashlock_hex)
+        return swap.get("lock_tx") if swap else None
+
+    def get_swap(self, hashlock_hex, lock_tx=None):
         s = self.swaps.get(hashlock_hex)
         if s is None:
             return EthSwap("", "", "0x" + "0" * 40, 0, 0, "none", "0x" + "0" * 64)
+        depth = int(s.get("confirmations", 100))
+        status = s["status"]
+        if status == "open" and depth < max(
+                1, int(self.required_confirmations)):
+            status = "pending"
         return EthSwap(s["initiator"], s["recipient"],
                        s.get("token", "0x" + "0" * 40),
-                       s["amount"], s["timeout"], s["status"], s["preimage"])
+                       s["amount"], s["timeout"], status, s["preimage"],
+                       confirmations=depth)
 
     def claim(self, key, hashlock_hex, preimage_hex):
         s = self.swaps[hashlock_hex]
