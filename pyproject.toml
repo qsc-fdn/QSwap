@@ -7,17 +7,32 @@ name = "qsc-swap"
 version = "0.1.0"
 description = "Atomic QSC <-> ETH swap MVP (native QSC timelock + HTLCv3 on Ethereum)"
 requires-python = ">=3.10"
+# NOTE: the `qsc` import package is NOT a PyPI dependency. It comes from a
+# QSC-Node checkout (distribution name "QSC_jimhe", pinned commit 764e177);
+# a bare "qsc" requirement would resolve to an unrelated PyPI package.
+# Install it from the checkout first -- see "Setup" in README.md.
+# Exact resolved versions are pinned in requirements.lock.
 dependencies = [
-    "qsc",  # install from a QSC_node checkout: pip install -e ../QSC_node
-    "grpcio",
-    "protobuf",
-    "requests",
-    "eth-account",
-    "eth-abi",
-    "eth-utils",
-    "pycryptodome",
-    "flask",
-    "gunicorn",
+    # Floors for grpcio/protobuf match QSC-Node's requirements.txt; the
+    # protobuf cap keeps the runtime compatible with QSC-Node's generated
+    # gRPC code (regenerate/repin together when QSC-Node bumps it).
+    "grpcio>=1.84,<2",
+    "protobuf>=7.35.1,<8",
+    "requests>=2.32,<3",
+    "eth-account>=0.14,<0.15",
+    "eth-abi>=6,<7",
+    "eth-utils>=6,<7",
+    # Capped <4: eth-keyfile (via eth-account) requires pycryptodome<4, so
+    # pycryptodome 4.x (QSC-Node's own lockfile/validator venv) cannot be
+    # co-installed with eth-account. >=3.20 still satisfies QSC-Node.
+    "pycryptodome>=3.20,<4",
+    "flask>=3.1,<4",
+    "gunicorn>=27,<28",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9,<10",
 ]
 
 [project.scripts]

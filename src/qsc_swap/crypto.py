@@ -123,6 +123,99 @@ def plan_timeouts_eth_to_qsc(now_unix: int, qsc_height: int, cfg,
     )
 
 
+# ---- deadline safety margins (H3) -----------------------------------
+# A secret-revealing claim must never be broadcast so close to a deadline
+# that it can land (or sit in a mempool, revealing the secret) after the
+# counterparty can refund. The margins below are defaults; every one can be
+# overridden with an optional config attribute of the same name (read via
+# getattr so config.py needs no new fields). Defaults are capped by a
+# fraction of the configured timeouts so short-timeout devnet profiles
+# (T2=30 s, 1 confirmation) keep working, while production profiles
+# (T1=7200 s, T2=3600 s) get at least ten minutes on the ETH side.
+
+ETH_BLOCK_SECONDS = 12
+
+
+def _cfg_int(cfg, name: str) -> int | None:
+    value = getattr(cfg, name, None)
+    return None if value is None else int(value)
+
+
+def slow_qsc_block_seconds(cfg) -> float:
+    """Worst-case seconds per QSC block used for deadline estimates.
+
+    QSC blocks can arrive slower than the nominal interval, which stretches
+    a height-based claim window in wall-clock time towards (or past) the
+    ETH deadline. Default: 1.5x the nominal interval. T1 = 2 * T2 leaves
+    limited headroom, so a larger factor must be paired with a larger T1
+    or direction-A accepts will (correctly) be refused.
+    """
+    factor = getattr(cfg, "qsc_block_interval_safety_factor", None)
+    factor = 1.5 if factor is None else float(factor)
+    if factor < 1.0:
+        raise ValueError("qsc_block_interval_safety_factor must be >= 1")
+    return float(cfg.qsc_block_interval) * factor
+
+
+def eth_claim_margin_seconds(cfg) -> int:
+    """Refuse an ETH secret-revealing claim this close to the ETH timeout.
+
+    Covers claim inclusion plus the counterparty seeing the reveal and
+    settling the other leg. Default max(10 min, 2x the ETH confirmation
+    time + 3 min), capped at T2/4 for short-timeout profiles.
+    """
+    explicit = _cfg_int(cfg, "eth_claim_margin_seconds")
+    if explicit is not None:
+        return max(0, explicit)
+    want = max(600, 2 * int(cfg.eth_confirmations) * ETH_BLOCK_SECONDS + 180)
+    cap = max(5, int(getattr(cfg, "t2_seconds", 3600)) // 4)
+    return min(want, cap)
+
+
+def qsc_claim_margin_blocks(cfg) -> int:
+    """Refuse a QSC secret-revealing claim this close to the refund height.
+
+    Covers claim inclusion, confirmation depth and a small reorg buffer:
+    a claim that only lands at/after the refund height still reveals the
+    secret while the counterparty refunds. Default qsc_confirmations + 4
+    blocks (at least 5), capped at a quarter of the T2 window in blocks.
+    """
+    explicit = _cfg_int(cfg, "qsc_claim_margin_blocks")
+    if explicit is not None:
+        return max(0, explicit)
+    want = max(5, int(cfg.qsc_confirmations) + 4)
+    window = blocks_for_seconds(int(getattr(cfg, "t2_seconds", 3600)),
+                                cfg.qsc_block_interval)
+    return min(want, max(2, window // 4))
+
+
+def eth_settle_margin_seconds(cfg) -> int:
+    """Time the counterparty needs to get a settlement claim included on
+    Ethereum after seeing a reveal on the QSC side."""
+    explicit = _cfg_int(cfg, "eth_settle_margin_seconds")
+    if explicit is not None:
+        return max(0, explicit)
+    want = max(120, int(cfg.eth_confirmations) * ETH_BLOCK_SECONDS)
+    cap = max(5, int(getattr(cfg, "t2_seconds", 3600)) // 4)
+    return min(want, cap)
+
+
+def qsc_reveal_eth_margin_seconds(cfg) -> int:
+    """Refuse a QSC secret-revealing claim this close to the ETH timeout.
+
+    The QSC claim must be included (up to one slow QSC block) and the maker
+    must still be able to claim the ETH leg before it expires. Default at
+    least 10 minutes on production profiles, capped at T1/4.
+    """
+    explicit = _cfg_int(cfg, "qsc_reveal_eth_margin_seconds")
+    if explicit is not None:
+        return max(0, explicit)
+    want = max(600, int(slow_qsc_block_seconds(cfg))
+               + eth_settle_margin_seconds(cfg))
+    cap = max(5, int(getattr(cfg, "t1_seconds", 7200)) // 4)
+    return min(want, cap)
+
+
 def plan_timeouts_qsc_to_eth(now_unix: int, qsc_height: int, cfg,
                              t2_seconds: int | None = None,
                              t1_seconds: int | None = None) -> TimeoutPlan:

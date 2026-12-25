@@ -274,3 +274,94 @@ def test_fetch_create_lock_fails_closed():
 
     qsc._stub.GetTransaction = unconfirmed
     assert qsc.fetch_create_lock(lock_id) is None
+
+
+def test_fetch_and_lock_status_require_confirmation_depth():
+    sender = generate_qsc_key("ml_dsa_44")
+    other = generate_qsc_key("ml_dsa_44")
+    qsc = _chain()
+    secret_hash = qsc_secret_hash(b"s" * 32, 1000, keccak512_height=3200)
+    lock_id, rec = qsc.create_lock(sender, other.address, 1000, 1005, 1050,
+                                   secret_hash)
+    # Create tx has 1 confirmation (FakeStub); requiring 5 makes the lock
+    # pending / unfetchable instead of open (H1).
+    qsc.confirmations = 5
+    assert qsc.fetch_create_lock(lock_id) is None
+    info = qsc.lock_status(lock_id, record_b64=rec)
+    assert info.status == "pending"
+    assert info.confirmations == 1
+    # Deep enough: fetchable and open again.
+    real_get = qsc._stub.GetTransaction
+
+    def deep(req, timeout=None):
+        resp = real_get(req, timeout=timeout)
+        resp.confirmations = 5
+        return resp
+
+    qsc._stub.GetTransaction = deep
+    found = qsc.fetch_create_lock(lock_id)
+    assert found is not None and found.confirmations == 5
+    info = qsc.lock_status(lock_id, record_b64=rec)
+    assert info.status == "open"
+    assert info.confirmations == 5
+
+
+def test_terminal_status_cached_only_once_deep():
+    from qsc_swap.qsc_side import QscLockInfo
+    qsc = _chain(height=1000)
+    qsc.confirmations = 5
+    info = QscLockInfo("claimed", 1000, "ab" * 32, "cd" * 32)
+    out = qsc._terminal("lock1", info)
+    assert out.status == "claimed" and out.confirmations == 1
+    assert "lock1" not in qsc._status_cache  # reorg still visible
+    qsc._stub.height = 1004
+    out = qsc._terminal("lock1", QscLockInfo("claimed", 1000, "ab" * 32,
+                                             "cd" * 32))
+    assert out.confirmations == 5
+    assert qsc._status_cache["lock1"].status == "claimed"
+
+
+def test_qsc_wait_tx_does_not_block_other_sends():
+    import threading
+    key = generate_qsc_key("ml_dsa_44")
+    qsc = _chain()
+    wait_started = threading.Event()
+    release_wait = threading.Event()
+    waits = {"n": 0}
+    real_wait = qsc.wait_tx
+
+    def blocking_wait(txhash_hex, timeout=900.0, poll=1.0,
+                      confirmations=None):
+        waits["n"] += 1
+        if waits["n"] == 1:
+            wait_started.set()
+            assert release_wait.wait(timeout=10)
+            return qsc.height()
+        return real_wait(txhash_hex, timeout=timeout, poll=poll,
+                         confirmations=confirmations)
+
+    qsc.wait_tx = blocking_wait
+    errors = []
+
+    def first_lock():
+        try:
+            qsc.create_lock(
+                key, key.address, 1000, 1005, 1050,
+                qsc_secret_hash(b"s" * 32, 1000, keccak512_height=3200))
+        except Exception as exc:  # noqa: BLE001 - asserted below
+            errors.append(exc)
+
+    thread = threading.Thread(target=first_lock)
+    thread.start()
+    assert wait_started.wait(timeout=10)
+    # While the lock waits for confirmation, another tx from the same key
+    # must still be pushed (previously _tx_lock blocked it for the whole
+    # wait), with the next nonce.
+    qsc.transfer(key, key.address, 50)
+    release_wait.set()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert errors == []
+    sent = [Transaction.from_pbdata(t) for t in qsc._stub.sent]
+    assert [t.type for t in sent] == ["create_timelock", "transfer"]
+    assert [int(t.nonce) for t in sent] == [1, 2]
