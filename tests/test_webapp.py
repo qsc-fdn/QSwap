@@ -234,7 +234,7 @@ def test_login_gate_protects_api(tmp_path):
         FakeQscKey(1), FakeEthKey("0x" + "a" * 40),
         FakeQscKey(2), FakeEthKey("0x" + "b" * 40),
         qsc=FakeQsc(clock=clock), eth=FakeEth(clock), start_worker=False,
-        password="correct horse")
+        password="correct horse battery")
     app.testing = True
     client = app.test_client()
     assert client.get("/api/status").status_code == 401
@@ -245,7 +245,7 @@ def test_login_gate_protects_api(tmp_path):
                        json={"password": "nope"}).status_code == 401
     assert client.get("/api/status").status_code == 401
     assert client.post("/api/login",
-                       json={"password": "correct horse"}).status_code == 200
+                       json={"password": "correct horse battery"}).status_code == 200
     res = client.get("/api/status")
     assert res.status_code == 200
     assert res.get_json()["auth"] is True
@@ -1449,7 +1449,7 @@ def test_password_login_is_rate_limited(tmp_path, monkeypatch):
         FakeQscKey(1), FakeEthKey("0x" + "a" * 40),
         FakeQscKey(2), FakeEthKey("0x" + "b" * 40),
         qsc=FakeQsc(clock=clock), eth=FakeEth(clock), start_worker=False,
-        password="correct horse")
+        password="correct horse battery")
     app.testing = True
     client = app.test_client()
     monkeypatch.setattr(webapp.time, "sleep", lambda _s: None)
@@ -1458,10 +1458,114 @@ def test_password_login_is_rate_limited(tmp_path, monkeypatch):
         res = client.post("/api/login", json={"password": "wrong"},
                           headers=headers)
         assert res.status_code == 401
-    res = client.post("/api/login", json={"password": "correct horse"},
+    res = client.post("/api/login", json={"password": "correct horse battery"},
                       headers=headers)
     assert res.status_code == 429
     other = app.test_client().post(
-        "/api/login", json={"password": "correct horse"},
+        "/api/login", json={"password": "correct horse battery"},
         headers={"X-Real-IP": "203.0.113.21"})
     assert other.status_code == 200, other.get_json()
+
+
+def test_password_session_is_read_only_and_cannot_spend_server_wallets(
+        tmp_path):
+    from qsc.crypto.slhdsa import KeyPair
+    cfg = load_config("sepolia")
+    clock = Clock(now=int(time.time()))
+    qsc = FakeQsc(clock=clock)
+    eth = FakeEth(clock)
+    _fund_taker(eth, "0x" + "a" * 40)
+    _fund_taker(eth, BROWSER)
+    _fund_pool(eth)
+    app = create_app(
+        cfg, tmp_path / "state",
+        FakeQscKey(1), FakeEthKey("0x" + "a" * 40),
+        FakeQscKey(2), FakeEthKey("0x" + "b" * 40),
+        qsc=qsc, eth=eth, start_worker=False,
+        password="correct horse battery staple")
+    app.testing = True
+    # A wallet taker creates a swap the admin may view but not touch.
+    taker = app.test_client()
+    _login_with(taker, KeyPair.generate("ml_dsa_44"))
+    res = taker.post("/api/swaps", json={
+        "direction": "eth_to_qsc", "amount": "105", "eth_asset": "USDC",
+        "taker_eth": BROWSER})
+    assert res.status_code == 200, res.get_json()
+    swap_id = res.get_json()["id"]
+
+    admin = app.test_client()
+    res = admin.post("/api/login",
+                     json={"password": "correct horse battery staple"})
+    assert res.status_code == 200, res.get_json()
+    # Legitimate admin viewing still works, for every swap.
+    body = admin.get("/api/status").get_json()
+    assert body["is_admin"] is True
+    assert body["is_maker"] is False
+    assert "maker" in body["wallets"]
+    assert [v["id"] for v in admin.get("/api/swaps").get_json()] == [swap_id]
+    view = admin.get(f"/api/swaps/{swap_id}").get_json()
+    assert view["status"] == "open"
+    assert view["mine"] is False
+
+    # Creating a swap must not fall through to the server taker wallet,
+    # in either direction, with or without a browser ETH address.
+    for payload in (
+            {"direction": "eth_to_qsc", "amount": "105",
+             "eth_asset": "USDC"},
+            {"direction": "qsc_to_eth", "amount": "1000",
+             "eth_asset": "USDC"},
+            {"direction": "eth_to_qsc", "amount": "105",
+             "eth_asset": "USDC", "taker_eth": BROWSER}):
+        res = admin.post("/api/swaps", json=payload)
+        assert res.status_code == 403, res.get_json()
+        assert "read-only" in res.get_json()["error"]
+    # Nor may it drive an existing swap or reprice the maker.
+    for action in ("accept", "claim", "refund", "settle", "cancel"):
+        res = admin.post(f"/api/swaps/{swap_id}/{action}", json={})
+        assert res.status_code == 403, (action, res.get_json())
+    res = admin.post(f"/api/swaps/{swap_id}/submitted",
+                     json={"kind": "lock_eth", "tx": "0x" + "0" * 64})
+    assert res.status_code == 403
+    assert admin.post("/api/settings",
+                      json={"min_qsc": 1000}).status_code == 403
+    assert admin.post("/api/dev/fund").status_code == 403
+
+    # Nothing was created or changed, and the wallet taker still works.
+    assert [v["id"] for v in admin.get("/api/swaps").get_json()] == [swap_id]
+    assert admin.get(f"/api/swaps/{swap_id}").get_json()["status"] == "open"
+    assert taker.post(f"/api/swaps/{swap_id}/cancel").status_code == 200
+
+
+def test_weak_or_default_password_config_fails_closed(tmp_path):
+    import pytest
+    cfg = load_config("sepolia")
+    clock = Clock(now=int(time.time()))
+    for weak in ("admin", "password", "changeme", "short", "",
+                 "change-me-to-a-long-password", "a" * 24,
+                 "adminadminadminadmin", "1234567890123456"):
+        with pytest.raises(ValueError, match="QSC_SWAP_PASSWORD"):
+            create_app(
+                cfg, tmp_path / "state",
+                FakeQscKey(1), FakeEthKey("0x" + "a" * 40),
+                FakeQscKey(2), FakeEthKey("0x" + "b" * 40),
+                qsc=FakeQsc(clock=clock), eth=FakeEth(clock),
+                start_worker=False, password=weak)
+
+
+def test_unset_password_login_fails_closed(tmp_path):
+    cfg = load_config("sepolia")
+    clock = Clock(now=int(time.time()))
+    app = create_app(
+        cfg, tmp_path / "state",
+        FakeQscKey(1), FakeEthKey("0x" + "a" * 40),
+        FakeQscKey(2), FakeEthKey("0x" + "b" * 40),
+        qsc=FakeQsc(clock=clock), eth=FakeEth(clock), start_worker=False)
+    app.testing = True
+    client = app.test_client()
+    for guess in ("admin", "correct horse battery staple", ""):
+        res = client.post("/api/login", json={"password": guess})
+        assert res.status_code == 401, res.get_json()
+    assert client.get("/api/status").status_code == 401
+    assert client.post("/api/swaps", json={
+        "direction": "eth_to_qsc", "amount": "105",
+        "eth_asset": "USDC"}).status_code == 401

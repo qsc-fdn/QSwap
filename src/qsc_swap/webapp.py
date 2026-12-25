@@ -2,7 +2,9 @@
 
 Serves a JSON API and a single-page UI. The app holds two local wallets
 (taker and maker) and drives the existing SwapEngine state machine.
-Set QSC_SWAP_PASSWORD to require a login before giving access to /api/*.
+Login is always on. QSC_SWAP_PASSWORD optionally enables a read-only
+password admin login; it must be a strong password (see
+_validate_admin_password) or the app refuses to start.
 """
 from __future__ import annotations
 
@@ -45,6 +47,37 @@ ONE_WEI = Decimal("0.000000000000000001")
 # The minimum swap size in QSC. The maker cannot set a lower value.
 MIN_QSC = Decimal("1000")
 HEX = set("0123456789abcdefABCDEF")
+# A password login is a read-only admin viewer. It is never a taker or the
+# maker, so it must not be able to spend the server wallets; the routes
+# enforce that, and a weak or default password refuses to start at all
+# rather than guarding even the read-only view with a guessable secret.
+MIN_ADMIN_PASSWORD_LENGTH = 16
+_WEAK_ADMIN_PASSWORDS = {
+    "admin", "administrator", "password", "passw0rd", "changeme",
+    "change-me", "change-me-to-a-long-password", "letmein", "default",
+    "secret", "qswap", "qsc-swap", "qsc_swap", "qscswap",
+}
+
+
+def _validate_admin_password(password):
+    """Return the configured admin password, or None when unset.
+
+    Unset disables password login (wallet login still works). A set but
+    weak or default password fails closed: create_app raises instead of
+    running with a guessable admin credential.
+    """
+    if password is None:
+        return None
+    if (not isinstance(password, str)
+            or len(password) < MIN_ADMIN_PASSWORD_LENGTH
+            or password.strip().lower() in _WEAK_ADMIN_PASSWORDS
+            or len(set(password)) < 6
+            or password.isdigit()):
+        raise ValueError(
+            "QSC_SWAP_PASSWORD must be a strong password of at least "
+            f"{MIN_ADMIN_PASSWORD_LENGTH} characters, or be left unset "
+            "to disable password login")
+    return password
 
 
 class ApiError(Exception):
@@ -205,7 +238,8 @@ class SwapApp:
         # small (a post-quantum public key can be several kilobytes).
         self.challenges = {}
         self.sessions = {}
-        # A password login is an admin role only; it is not a maker or a taker.
+        # A password login is a read-only admin viewer only; it is not a
+        # maker or a taker and cannot spend the server wallets.
         self.auth_on = True
         self.quotes = {}
         self._quote = None
@@ -524,7 +558,7 @@ class SwapApp:
         return out
 
     # ---- read models -------------------------------------------------
-    def status(self, user=None) -> dict:
+    def status(self, user=None, admin=False) -> dict:
         # Read-only: RPC calls run without the global lock.
         with nullcontext():
             out = {
@@ -559,9 +593,12 @@ class SwapApp:
             except Exception as exc:
                 out["errors"].append(f"ETH RPC: {exc}")
             maker_user = self.is_maker(user)
+            # The read-only password admin may view both server wallets,
+            # but is not the maker (is_maker below stays wallet-based).
+            can_view_maker = maker_user or admin
             for role, qk, ek in (("taker", self.taker_qsc, self.taker_eth),
                                  ("maker", self.maker_qsc, self.maker_eth)):
-                if role == "maker" and not maker_user:
+                if role == "maker" and not can_view_maker:
                     # Other users do not see the maker wallet details.
                     continue
                 w = {"qsc": qk.qaddress, "qsc_hex": qk.address.hex(),
@@ -599,12 +636,15 @@ class SwapApp:
                                 "qsc_hex": user["qsc"],
                                 "scheme": user["scheme"]}
             out["is_maker"] = maker_user
+            out["is_admin"] = bool(admin)
             return out
 
-    def list_views(self, user=None) -> list:
+    def list_views(self, user=None, admin=False) -> list:
         # Read-only: no global lock, so a slow RPC cannot block writes.
         now = time.time()
-        maker = self.is_maker(user)
+        # The password admin views every swap, like the maker, but the
+        # write routes reject it; viewing is all it can do.
+        maker = self.is_maker(user) or admin
         height = self._qsc_height()
         tmap = {r.id: r for r in self.taker.store.list()}
         mmap = {r.id: r for r in self.maker.store.list()}
@@ -619,12 +659,13 @@ class SwapApp:
         views.sort(key=lambda v: -v["created_at"])
         return views
 
-    def get_view(self, swap_id: str, user=None) -> dict:
+    def get_view(self, swap_id: str, user=None, admin=False) -> dict:
         t = self._load(self.taker.store, swap_id)
         m = self._load(self.maker.store, swap_id)
         if t is None and m is None:
             raise ApiError("swap not found", 404)
-        if not self.is_maker(user) and (t is None or not self._owns(t, user)):
+        if (not self.is_maker(user) and not admin
+                and (t is None or not self._owns(t, user))):
             # Do not disclose that another user's swap exists.
             raise ApiError("swap not found", 404)
         v = self._view(t, m, time.time(), self._qsc_height())
@@ -935,6 +976,13 @@ class SwapApp:
             trusted_hash_link=True, expected_rate=sell)
 
     def create_swap(self, body: dict, user=None) -> dict:
+        if user is None and self.auth_on:
+            # With login on, only a QSC wallet user may create a swap.
+            # A password admin session has no wallet user, and falling
+            # through here would lock funds from the server taker wallet.
+            # (Login-off local mode keeps the server-wallet flow.)
+            raise ApiError("log in with a QSC wallet to create a swap; "
+                           "the password admin is read-only", 403)
         direction = body.get("direction")
         if direction not in ("eth_to_qsc", "qsc_to_eth"):
             raise ApiError("unknown swap direction")
@@ -1774,6 +1822,9 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
                *, qsc=None, eth=None, settings=None, devnet_dir=None,
                start_worker=True, worker_interval=2.0, password=None,
                session_secret=None, cookie_secure=False, require_login=True):
+    # Fail closed before touching any state: a weak/default admin
+    # password must not run at all. Unset disables password login.
+    password = _validate_admin_password(password)
     core = SwapApp(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
                    qsc=qsc, eth=eth, settings=settings, devnet_dir=devnet_dir)
     app = Flask(__name__, static_folder=None)
@@ -1806,7 +1857,24 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
         return core.get_session(sid)
 
     def is_admin():
-        return session.get("role") == "admin"
+        """True only for a password login: a read-only admin viewer."""
+        return (bool(session.get("auth"))
+                and session.get("login_kind") == "password"
+                and session.get("role") == "admin")
+
+    def _admin_read_only():
+        """403 for password-admin writes, or None for other sessions.
+
+        Every action that can spend a server wallet (creating a swap,
+        accept/settle from the maker wallet, claim/refund/cancel/submit
+        for the taker, settings that reprice the maker, dev funding)
+        goes through this check; the admin may only view.
+        """
+        if is_admin():
+            return jsonify({"error": "the password admin is read-only; "
+                                     "log in with a QSC wallet for "
+                                     "this action"}), 403
+        return None
 
     def is_loopback():
         addr = request.remote_addr or ""
@@ -1912,11 +1980,16 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
     @app.post("/api/login")
     def api_login():
         body = request.get_json(silent=True) or {}
-        if password and body.get("password") is not None \
+        if body.get("password") is not None \
                 and not body.get("signature"):
             if _rate_limited("password", 10, 900.0):
                 return jsonify({"error":
                                 "too many login attempts; try again later"}), 429
+            if not password:
+                # No password configured: password login is disabled,
+                # never a fallback that any password can satisfy.
+                return jsonify({"error":
+                                "password login is not enabled"}), 401
             given = str(body.get("password") or "")
             if hmac.compare_digest(given.encode(), password.encode()):
                 old = session.get("sid")
@@ -2056,26 +2129,34 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
     @app.get("/api/status")
     def api_status():
         def status_with_auth():
-            out = core.status(current_user())
+            out = core.status(current_user(), admin=is_admin())
             out["auth"] = auth_on
             return out
         return run(status_with_auth)
 
     @app.get("/api/swaps")
     def api_swaps():
-        return run(lambda: core.list_views(current_user()))
+        return run(lambda: core.list_views(current_user(),
+                                           admin=is_admin()))
 
     @app.post("/api/swaps")
     def api_create_swap():
+        denied = _admin_read_only()
+        if denied is not None:
+            return denied
         return run(lambda: core.create_swap(
             request.get_json(silent=True) or {}, current_user()))
 
     @app.get("/api/swaps/<swap_id>")
     def api_swap(swap_id):
-        return run(lambda: core.get_view(swap_id, current_user()))
+        return run(lambda: core.get_view(swap_id, current_user(),
+                                         admin=is_admin()))
 
     @app.post("/api/swaps/<swap_id>/<action>")
     def api_action(swap_id, action):
+        denied = _admin_read_only()
+        if denied is not None:
+            return denied
         user = current_user()
         if action in ("accept", "settle") and not core.is_maker(user):
             return jsonify({"error": "maker only"}), 403
@@ -2093,11 +2174,17 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
 
     @app.post("/api/swaps/<swap_id>/submitted")
     def api_submitted(swap_id):
+        denied = _admin_read_only()
+        if denied is not None:
+            return denied
         return run(lambda: core.submitted(
             swap_id, request.get_json(silent=True) or {}, current_user()))
 
     @app.post("/api/settings")
     def api_settings():
+        denied = _admin_read_only()
+        if denied is not None:
+            return denied
         if not core.is_maker(current_user()):
             return jsonify({"error": "maker only"}), 403
         return run(lambda: {"settings": core.update_settings(
@@ -2105,6 +2192,9 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
 
     @app.post("/api/dev/fund")
     def api_fund():
+        denied = _admin_read_only()
+        if denied is not None:
+            return denied
         if not (core.is_maker(current_user()) or is_loopback()):
             return jsonify({"error": "maker or local only"}), 403
         return run(core.dev_fund)

@@ -10,7 +10,7 @@ from qsc.generated import qsc_pb2
 
 from qsc_swap.crypto import keccak512_bytes, sha256_bytes
 from qsc_swap.eth_side import EthSwap
-from qsc_swap.qsc_side import QscLockInfo
+from qsc_swap.qsc_side import QscCreateLock, QscLockInfo
 
 
 class Clock:
@@ -63,6 +63,9 @@ class FakeQsc:
         self._seq = 0
         self._pending = {}
         self._prep_seq = 0
+        # Opt-in: existing webapp tests model a node index that does not
+        # show the lock yet and monkeypatch find_create_lock_tx themselves.
+        self.find_locks = False
 
     def height(self):
         return self.height_value
@@ -100,16 +103,44 @@ class FakeQsc:
             "amount": int(amount), "unlock_height": int(unlock_height),
             "refund_height": int(refund_height),
             "secret_hash": bytes(secret_hash), "status": "open",
+            "escrow": b"\x07" * 64, "confirmations": 1,
             "hash_at_height": self.height_value + 1, "secret_hex": None,
         }
-        record = qsc_pb2.TimelockRecord(
-            timelock=bytes.fromhex(lock_id), sender=key.address,
-            beneficiary=bytes(beneficiary), escrow=b"\x07" * 64,
-            amount=int(amount), unlock_height=int(unlock_height),
-            refund_height=int(refund_height), secret_hash=bytes(secret_hash))
         self.txs.append(lock_id)
-        return lock_id, base64.b64encode(
+        return lock_id, self._record_b64(lock_id)
+
+    def _record_b64(self, lock_id):
+        lock = self.locks[lock_id]
+        record = qsc_pb2.TimelockRecord(
+            timelock=bytes.fromhex(lock_id), sender=lock["sender"],
+            beneficiary=lock["beneficiary"], escrow=lock["escrow"],
+            amount=int(lock["amount"]),
+            unlock_height=int(lock["unlock_height"]),
+            refund_height=int(lock["refund_height"]),
+            secret_hash=lock["secret_hash"])
+        return base64.b64encode(
             record.SerializeToString(deterministic=True)).decode("ascii")
+
+    def fetch_create_lock(self, lock_id_hex):
+        """On-chain truth: built from self.locks, not from any blob."""
+        lock = self.locks.get(str(lock_id_hex).lower())
+        if lock is None or int(lock.get("confirmations", 1)) < 1:
+            return None
+        return QscCreateLock(record_b64=self._record_b64(
+                                 str(lock_id_hex).lower()),
+                             confirmations=int(lock.get("confirmations", 1)),
+                             block_number=11)
+
+    def find_create_lock_tx(self, sender, beneficiary, amount, secret_hash):
+        if not self.find_locks:
+            return None
+        for lock_id, lock in self.locks.items():
+            if (bytes(lock["sender"]) == bytes(sender)
+                    and bytes(lock["beneficiary"]) == bytes(beneficiary)
+                    and int(lock["amount"]) == int(amount)
+                    and bytes(lock["secret_hash"]) == bytes(secret_hash)):
+                return lock_id, self._record_b64(lock_id)
+        return None
 
     def claim_lock(self, key, lock_id_hex, record_b64, secret, fee=0):
         lock = self.locks[lock_id_hex]
@@ -229,7 +260,9 @@ class FakeEth:
             "amount": int(amount_wei), "timeout": int(timeout_unix),
             "status": "open", "preimage": "0x" + "0" * 64,
         }
-        return self._next_id()
+        tx = self._next_id()
+        self.swaps[hashlock_hex]["lock_tx"] = tx
+        return tx
 
     def lock_token(self, key, hashlock_hex, recipient, token, amount_units,
                    timeout_unix):
@@ -241,7 +274,13 @@ class FakeEth:
             "timeout": int(timeout_unix), "status": "open",
             "preimage": "0x" + "0" * 64,
         }
-        return self._next_id()
+        tx = self._next_id()
+        self.swaps[hashlock_hex]["lock_tx"] = tx
+        return tx
+
+    def find_lock_tx(self, hashlock_hex):
+        swap = self.swaps.get(hashlock_hex)
+        return swap.get("lock_tx") if swap else None
 
     def get_swap(self, hashlock_hex):
         s = self.swaps.get(hashlock_hex)

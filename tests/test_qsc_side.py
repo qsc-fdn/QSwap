@@ -16,6 +16,7 @@ class FakeStub:
         self.height = height
         self.sent = []
         self.nonce = 0
+        self.txs = {}
 
     def GetNodeState(self, req, timeout=None):
         return qsc_pb2.GetNodeStateResp(info=qsc_pb2.NodeInfo(
@@ -36,14 +37,21 @@ class FakeStub:
     def PushTransaction(self, req, timeout=None):
         self.sent.append(req.transaction_signed)
         tx = Transaction.from_pbdata(req.transaction_signed)
+        self.txs[bytes(tx.txhash).hex()] = req.transaction_signed
         self.nonce += 1
         return qsc_pb2.PushTransactionResp(
             error_code=qsc_pb2.PushTransactionResp.SUBMITTED,
             tx_hash=bytes(tx.txhash))
 
     def GetTransaction(self, req, timeout=None):
-        return qsc_pb2.GetTransactionResp(confirmations=1,
+        pb_tx = self.txs.get(bytes(req.tx_hash).hex())
+        if pb_tx is None:
+            return qsc_pb2.GetTransactionResp(confirmations=0,
+                                              block_number=0)
+        resp = qsc_pb2.GetTransactionResp(confirmations=1,
                                           block_number=self.height)
+        resp.tx.CopyFrom(pb_tx)
+        return resp
 
 
 def _chain(height=1000):
@@ -219,3 +227,50 @@ def test_qsc_nonce_is_reserved_before_push(tmp_path):
     assert qsc._last_nonce[addr] == 1
     saved = json.loads(qsc.nonce_path.read_text())
     assert saved[addr.hex()] == 1
+
+
+def test_fetch_create_lock_reads_onchain_tx():
+    sender = generate_qsc_key("ml_dsa_44")
+    other = generate_qsc_key("ml_dsa_44")
+    qsc = _chain()
+    secret_hash = qsc_secret_hash(b"s" * 32, 1000, keccak512_height=3200)
+    lock_id, _rec = qsc.create_lock(sender, other.address, 1000, 1005, 1050,
+                                    secret_hash)
+    found = qsc.fetch_create_lock(lock_id)
+    assert found is not None
+    assert found.confirmations >= 1
+    record = decode_lock_record(found.record_b64)
+    assert bytes(record.timelock).hex() == lock_id
+    assert bytes(record.sender) == sender.address
+    assert bytes(record.beneficiary) == other.address
+    assert int(record.amount) == 1000
+    assert int(record.unlock_height) == 1005
+    assert int(record.refund_height) == 1050
+    assert bytes(record.secret_hash) == secret_hash
+    assert len(bytes(record.escrow)) == 64
+
+
+def test_fetch_create_lock_fails_closed():
+    key = generate_qsc_key("ml_dsa_44")
+    qsc = _chain()
+    # Unknown tx id.
+    assert qsc.fetch_create_lock("ab" * 32) is None
+    # Malformed id.
+    assert qsc.fetch_create_lock("not-hex") is None
+    assert qsc.fetch_create_lock("ab" * 10) is None
+    # A confirmed non-create tx (transfer) is not a lock.
+    transfer_id = qsc.transfer(key, key.address, 50)
+    assert qsc.fetch_create_lock(transfer_id) is None
+    # An unconfirmed create tx is not a lock yet.
+    lock_id, _rec = qsc.create_lock(
+        key, key.address, 1000, 1005, 1050,
+        qsc_secret_hash(b"s" * 32, 1000, keccak512_height=3200))
+    real_get = qsc._stub.GetTransaction
+
+    def unconfirmed(req, timeout=None):
+        resp = real_get(req, timeout=timeout)
+        resp.confirmations = 0
+        return resp
+
+    qsc._stub.GetTransaction = unconfirmed
+    assert qsc.fetch_create_lock(lock_id) is None

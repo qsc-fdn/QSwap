@@ -52,7 +52,7 @@ qsc-swap-web --network devnet --state-dir /tmp/qsc-web \
   test token tUSDT (`0x027847Dc41C7a3198a28B9c7B27B5a0BC5bD23A0`, `faucet()`
   gives 10,000 per call). Mainnet uses the real USDC and USDT addresses.
   Token locks call `lockToken`; the browser wallet first sends an `approve`
-  transaction for a very large allowance, so later swaps skip the approve.
+  transaction for exactly the lock amount, so no standing allowance remains.
   If the old allowance is nonzero and too small, it is reset to zero first
   (USDT rule). The maker's wallet must hold the token to lock it, and both
   wallets still need a little ETH for gas. Prices are fixed per 1 QSC: a user
@@ -350,7 +350,7 @@ blocks. The tests cover:
 
 - both directions end to end: ETH lock, QSC lock, claim, maker settle, with
   balance changes and on-chain status checks;
-- approve once (nonce delta 2 then 1, allowance stays near the max) and the
+- exact-amount approval per lock (nonce delta 2 each time, allowance back to 0) and the
   skipped QSC gas top-up when the taker already holds QSC;
 - refund paths both ways: maker QSC refund at the refund block, taker ETH
   refund at timeout, maker token refund at timeout, taker QSC refund at the
