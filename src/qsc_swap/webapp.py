@@ -9,8 +9,11 @@ _validate_admin_password) or the app refuses to start.
 Production (mainnet) guards, all fail-closed:
 
 * Browser-secret swaps rely on a trusted hash link the maker cannot
-  verify (review C1), so they are refused on mainnet unless the
-  operator explicitly sets QSC_SWAP_ALLOW_TRUSTED_HASH_LINK=1.
+  verify (review C1) until the QSC SHA-256 timelock activation
+  (qsc_sha256_timelock_height, default 12000, plus qsc_confirmations
+  margin), from which hash_qsc == hash_eth and the link is verified
+  by equality. Below activation they are refused on mainnet unless
+  the operator explicitly sets QSC_SWAP_ALLOW_TRUSTED_HASH_LINK=1.
 * The app refuses to start on mainnet without a Secure session cookie
   (QSC_SWAP_COOKIE_SECURE=1, i.e. behind HTTPS; review H11).
 * Every response carries a strict Content-Security-Policy and the
@@ -44,7 +47,9 @@ from qsc.crypto.slhdsa import (scheme_from_public_key,
 
 from .config import NATIVE_TOKEN, load_config
 from .crypto import (
-    SHOR_PER_QSC, WEI_PER_ETH, qsc_hash_rule, qsc_to_shor)
+    SHOR_PER_QSC, WEI_PER_ETH, cfg_qsc_hash_rule,
+    cfg_sha256_timelock_active, cfg_sha256_timelock_height,
+    qsc_to_shor)
 from .eth_side import build_eth_htlc
 from .qsc_side import QscChain, generate_qsc_key, load_qsc_key, save_qsc_key
 from .state import SwapStore
@@ -235,6 +240,14 @@ def _fetch_coinbase_intent(target: str, user_agent: str = COINBASE_ANDROID_UA) -
         if loc.startswith("intent://"):
             return loc
         url = urllib.parse.urljoin(url, loc)
+        # M13: this unauthenticated endpoint makes the server fetch a
+        # URL; only follow redirects that stay on Coinbase's link
+        # hosts over HTTPS, never to an arbitrary/internal address.
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").lower()
+        if parts.scheme != "https" or not (
+                host == "cb-w.com" or host.endswith(".cb-w.com")):
+            break
     raise ApiError("could not get the Coinbase Wallet link", 502)
 
 
@@ -282,6 +295,25 @@ def _rewrite_intent_fallback(intent: str, fallback: str) -> str:
     return head + sep + tail
 
 
+def _bounded_decimal(value) -> Decimal:
+    """Parse a user-supplied Decimal with bounded size (M14).
+
+    Decimal("1e1000000") is cheap to parse but _trim()/quantize() on
+    it builds a million-digit string. Reject long inputs, many
+    digits, and large exponents before any formatting happens.
+    Raises InvalidOperation/ValueError like Decimal() does.
+    """
+    text = str(value).strip()
+    if len(text) > 40:
+        raise InvalidOperation("number is too long")
+    number = Decimal(text)
+    if number.is_finite():
+        _sign, digits, exponent = number.as_tuple()
+        if len(digits) > 30 or not -30 <= exponent <= 18:
+            raise InvalidOperation("number is out of range")
+    return number
+
+
 def _trim(d: Decimal) -> str:
     s = format(d, "f")
     if "." in s:
@@ -327,14 +359,18 @@ class SwapApp:
                  devnet_dir=None, allow_trusted_hash_link=None):
         self.cfg = cfg
         # C1 guard: a browser taker supplies only the two hashlocks of
-        # its secret, and post-fork (QSC Keccak-512 vs ETH SHA-256)
-        # the maker cannot verify they share one secret. Accepting
-        # such a swap trusts the taker not to lock the two legs under
-        # different secrets and drain the maker. On mainnet that is
-        # refused unless the operator explicitly opted in with
+        # its secret. In the Keccak-512 regime (post-fork, before the
+        # SHA-256 timelock activation + margin) the maker cannot
+        # verify they share one secret; accepting such a swap trusts
+        # the taker not to lock the two legs under different secrets
+        # and drain the maker. On mainnet that is refused unless the
+        # operator explicitly opted in with
         # QSC_SWAP_ALLOW_TRUSTED_HASH_LINK=1 (trusted/capped takers
-        # only). Sepolia/devnet are unaffected. An explicit argument
-        # wins over the environment (tests use it).
+        # only). Once the SHA-256 regime is active the hashlocks must
+        # be equal and are verified, so no opt-in is needed (and a
+        # mismatched pair is refused even with it). Sepolia/devnet
+        # are unaffected below activation. An explicit argument wins
+        # over the environment (tests use it).
         self.production = _is_production_profile(cfg)
         self.allow_trusted_hash_link = (
             _trusted_hash_link_opt_in()
@@ -350,9 +386,13 @@ class SwapApp:
                 ALLOW_TRUSTED_HASH_LINK_ENV)
         elif self.production:
             log.warning(
-                "mainnet: browser-secret swaps are disabled (trusted "
-                "hash link cannot be verified); set %s=1 only for "
-                "trusted, capped takers", ALLOW_TRUSTED_HASH_LINK_ENV)
+                "mainnet: browser-secret swaps are disabled until "
+                "the QSC SHA-256 timelock activation (height %s + %s "
+                "confirmations) makes the hash link verifiable; set "
+                "%s=1 only for trusted, capped takers",
+                cfg_sha256_timelock_height(cfg),
+                getattr(cfg, "qsc_confirmations", 0),
+                ALLOW_TRUSTED_HASH_LINK_ENV)
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.taker_qsc = taker_qsc
@@ -396,23 +436,43 @@ class SwapApp:
         self.settings_path = self.state_dir / "settings.json"
         self.settings = self._load_settings(settings)
 
+    def _sha256_regime(self, height=None) -> bool:
+        """True when the verifiable SHA-256 hash-link regime is active.
+
+        Height is read at decision time (create/accept/status), with
+        the qsc_confirmations margin from crypto.cfg_qsc_hash_rule.
+        An unreadable height is not the regime: fail closed.
+        """
+        if height is None:
+            height = self._qsc_height()
+        return cfg_sha256_timelock_active(height, self.cfg)
+
     @property
     def browser_secret_swaps_enabled(self) -> bool:
-        """Whether browser-secret (trusted hash link) swaps may run."""
-        return not self.production or self.allow_trusted_hash_link
+        """Whether browser-secret swaps may run right now.
+
+        Always on test nets; on mainnet only with the trusted-hash
+        opt-in, or once the SHA-256 regime makes the link verifiable
+        by equality (then no trust is involved).
+        """
+        return (not self.production or self.allow_trusted_hash_link
+                or self._sha256_regime())
 
     def _check_trusted_hash_link_allowed(self, browser_secret: bool):
         """Fail closed on mainnet for unverifiable browser hashlocks.
 
         Server-generated secrets are exempt: the server made both
         hashes from one secret, so the link is real, not trusted.
+        In the SHA-256 regime browser secrets are exempt too: the
+        engine verifies hash_eth == hash_qsc before locking.
         """
         if browser_secret and not self.browser_secret_swaps_enabled:
             raise ApiError(
-                "browser-secret swaps are disabled on mainnet: the "
-                "maker cannot verify that the ETH and QSC hashlocks "
-                "share one secret, so accepting could drain the "
-                "maker. The operator can set "
+                "browser-secret swaps are disabled on mainnet until "
+                "the QSC SHA-256 timelock activation: the maker "
+                "cannot verify that the ETH and QSC hashlocks share "
+                "one secret, so accepting could drain the maker. "
+                "The operator can set "
                 f"{ALLOW_TRUSTED_HASH_LINK_ENV}=1 only for trusted, "
                 "capped takers.", 403)
 
@@ -473,7 +533,7 @@ class SwapApp:
             base.update(overrides)
         for key in self.NUMERIC_SETTINGS:
             try:
-                base[key] = _trim(Decimal(str(base[key]).strip()))
+                base[key] = _trim(_bounded_decimal(base[key]))
             except Exception:
                 base[key] = _trim(Decimal(str({
                     "usdc_buy_price": "0.105", "usdc_sell_price": "0.095",
@@ -525,12 +585,14 @@ class SwapApp:
                     **q["terms"]}
 
     def update_settings(self, body: dict) -> dict:
+        if not isinstance(body, dict):
+            raise ApiError("invalid request body", 400)
         with self.lock:
             s = dict(self.settings)
             for key in self.NUMERIC_SETTINGS:
                 if key in body and body[key] is not None:
                     try:
-                        value = Decimal(str(body[key]).strip())
+                        value = _bounded_decimal(body[key])
                     except (InvalidOperation, ValueError):
                         raise ApiError(f"{key} must be a number")
                     if not value.is_finite() or not value > 0:
@@ -730,11 +792,17 @@ class SwapApp:
     def status(self, user=None, admin=False) -> dict:
         # Read-only: RPC calls run without the global lock.
         with nullcontext():
+            height = self._qsc_height()
+            maker_user = self.is_maker(user)
+            # The read-only password admin may view both server wallets,
+            # but is not the maker (is_maker below stays wallet-based).
+            can_view_maker = maker_user or admin
             out = {
                 "network": self.cfg.name,
                 "devnet": self.devnet_dir is not None,
-                "browser_secret_swaps_enabled":
-                    self.browser_secret_swaps_enabled,
+                "browser_secret_swaps_enabled": (
+                    not self.production or self.allow_trusted_hash_link
+                    or self._sha256_regime(height)),
                 "settings": dict(self.settings),
                 "quote": self.quote(),
                 "eth_assets": self._eth_assets(),
@@ -742,17 +810,33 @@ class SwapApp:
                 "t2_seconds": self.cfg.t2_seconds,
                 "min_eth": fmt_eth_exact(self.cfg.min_eth_wei),
                 "min_qsc": fmt_qsc_exact(self.cfg.min_qsc_shor),
-                "qsc": {"node": self.cfg.qsc_node},
-                "eth": {"rpc": self.cfg.eth_rpc, "htlc": self.cfg.eth_htlc,
+                # M12: never hand the raw RPC URL (it may carry a
+                # provider API key in its path/query) or the internal
+                # QSC node address to every logged-in user. The
+                # browser wallet only needs the RPC origin, which is
+                # also all the CSP allows; operators must use an RPC
+                # endpoint whose origin is usable keylessly from the
+                # browser. The node address is maker/admin only.
+                "qsc": ({"node": self.cfg.qsc_node}
+                        if can_view_maker else {}),
+                "eth": {"rpc": _rpc_origin(self.cfg.eth_rpc),
+                        "htlc": self.cfg.eth_htlc,
                         "chain_id": self.cfg.eth_chain_id},
                 "wallets": {},
                 "errors": [],
             }
-            height = self._qsc_height()
             if height is not None:
                 out["qsc"]["height"] = height
-                out["qsc"]["hash_rule"] = qsc_hash_rule(
-                    height, self.cfg.qsc_keccak512_height)
+                # The browser derives hash_qsc from this rule
+                # (web/qsc_keys.js secretHashes): "sha256" in the
+                # verifiable regime, so hash_qsc == hash_eth. The
+                # server re-verifies the pair regardless.
+                out["qsc"]["hash_rule"] = cfg_qsc_hash_rule(
+                    height, self.cfg)
+                out["qsc"]["sha256_timelock_height"] = \
+                    cfg_sha256_timelock_height(self.cfg)
+                out["qsc"]["hash_link_verifiable"] = \
+                    self._sha256_regime(height)
             else:
                 out["errors"].append("QSC node is not reachable")
             try:
@@ -761,12 +845,10 @@ class SwapApp:
                 pass
             try:
                 out["eth"]["block"] = self.eth.block_number()
-            except Exception as exc:
-                out["errors"].append(f"ETH RPC: {exc}")
-            maker_user = self.is_maker(user)
-            # The read-only password admin may view both server wallets,
-            # but is not the maker (is_maker below stays wallet-based).
-            can_view_maker = maker_user or admin
+            except Exception:
+                # Exception text can embed the RPC URL/key (M12).
+                log.warning("ETH RPC block_number failed", exc_info=True)
+                out["errors"].append("ETH RPC is not reachable")
             for role, qk, ek in (("taker", self.taker_qsc, self.taker_eth),
                                  ("maker", self.maker_qsc, self.maker_eth)):
                 if role == "maker" and not can_view_maker:
@@ -795,6 +877,12 @@ class SwapApp:
                 out["wallets"][role] = w
             if user:
                 w = dict(out["wallets"]["taker"])
+                if not can_view_maker:
+                    # M12: a wallet-login taker uses its own browser
+                    # ETH wallet; do not expose the server taker
+                    # wallet address/balances to every user.
+                    for key in ("eth", "eth_balance", "tokens"):
+                        w.pop(key, None)
                 w["qsc"] = user["qaddress"]
                 w["qsc_hex"] = user["qsc"]
                 try:
@@ -1119,6 +1207,9 @@ class SwapApp:
         # stored server-side only when the taker later claims, which
         # is after the maker has locked. Server-generated orders
         # carry secret_hex from creation and are genuinely linked.
+        # trusted_hash_link=True below is safe in the SHA-256 regime:
+        # the engine verifies hash_eth == hash_qsc there and refuses
+        # a mismatched pair even with the flag set.
         self._check_trusted_hash_link_allowed(
             browser_secret=not getattr(t, "secret_hex", ""))
         symbol, label, _dec = self._rec_asset(t)
@@ -1156,6 +1247,8 @@ class SwapApp:
             trusted_hash_link=True, expected_rate=sell)
 
     def create_swap(self, body: dict, user=None) -> dict:
+        if not isinstance(body, dict):
+            raise ApiError("invalid request body", 400)
         if user is None and self.auth_on:
             # With login on, only a QSC wallet user may create a swap.
             # A password admin session has no wallet user, and falling
@@ -1181,7 +1274,7 @@ class SwapApp:
                 raise ApiError("invalid taker_eth address")
             taker_eth = to_checksum_address(taker_eth)
         try:
-            amount = Decimal(str(body.get("amount", "")).strip())
+            amount = _bounded_decimal(body.get("amount", ""))
         except (InvalidOperation, ValueError):
             raise ApiError("enter a valid amount")
         if not amount.is_finite() or amount <= 0:
@@ -1275,18 +1368,25 @@ class SwapApp:
         h_eth = str(body.get("hash_eth") or "").strip().lower().removeprefix("0x")
         h_qsc = str(body.get("hash_qsc") or "").strip().lower().removeprefix("0x")
         if h_eth or h_qsc:
-            # QSC uses SHA-256 (32 bytes) below its Keccak-512 fork height and
-            # Keccak-512 (64 bytes) at or above it; ETH always uses SHA-256.
+            # Hash rule at prepare height: SHA-256 (32 bytes) below
+            # the Keccak-512 fork and again from the SHA-256 timelock
+            # activation + margin; Keccak-512 (64 bytes) between.
+            # ETH always uses SHA-256. Server-authoritative: in the
+            # SHA-256 regime the pair must be equal, whatever the
+            # browser computed (the engine re-checks at accept).
             if (len(h_eth) != 64
                     or any(c not in HEX for c in h_eth + h_qsc)):
                 raise ApiError("invalid swap secret hash")
-            try:
-                qsc_rule = qsc_hash_rule(self.qsc.height(),
-                                         self.cfg.qsc_keccak512_height)
-            except Exception:
-                qsc_rule = "keccak512"
+            height = self._qsc_height()
+            qsc_rule = (cfg_qsc_hash_rule(height, self.cfg)
+                        if height is not None else "keccak512")
             if len(h_qsc) != (128 if qsc_rule == "keccak512" else 64):
                 raise ApiError("invalid swap secret hash")
+            if self._sha256_regime(height) and h_eth != h_qsc:
+                raise ApiError(
+                    "QSC and ETH hashlocks do not match: since the "
+                    "QSC SHA-256 timelock activation both hashlocks "
+                    "must be the same SHA-256 hash")
             sec_hashes = (h_eth, h_qsc)
         with self._create_lock:
             tx_req = None
@@ -1349,7 +1449,11 @@ class SwapApp:
         return self._view(t, m, time.time(), self._qsc_height())
 
     def claim(self, swap_id: str, user=None, body=None) -> dict:
+        if body is not None and not isinstance(body, dict):
+            raise ApiError("invalid request body", 400)
         secret = str((body or {}).get("secret") or "").strip()
+        if len(secret) > 128:  # a 32-byte secret is 64 hex chars
+            raise ApiError("invalid swap secret", 400)
         with self._swap_lock(swap_id):
             t = self._load(self.taker.store, swap_id)
             if t is None:
@@ -1500,6 +1604,8 @@ class SwapApp:
         Network waits run outside the swap lock so one user cannot block the
         app, and only a few waits run at the same time.
         """
+        if not isinstance(body, dict):
+            raise ApiError("invalid request body", 400)
         kind = body.get("kind")
         if kind not in ("lock_eth", "claim_eth", "refund_eth",
                         "lock_qsc", "claim_qsc", "refund_qsc"):
@@ -1526,7 +1632,7 @@ class SwapApp:
                 m = self._load(self.maker.store, swap_id)
             return self._view(t, m, time.time(), self._qsc_height())
         sig = str(body.get("signature") or "").removeprefix("0x")
-        if not sig or any(c not in HEX for c in sig):
+        if not sig or len(sig) > 131072 or any(c not in HEX for c in sig):
             raise ApiError("invalid transaction signature")
         with self._swap_lock(swap_id):
             t = self._load(self.taker.store, swap_id)
@@ -1979,6 +2085,8 @@ def _session_secret(state_dir, provided=None) -> str:
 
 def _wallet_identity(body: dict) -> dict:
     pk_hex = str(body.get("pk") or "").removeprefix("0x").strip().lower()
+    if len(pk_hex) > 16384:  # M14: PQ public keys are a few KB at most
+        raise ApiError("invalid QSC public key")
     addr_in = str(body.get("address") or "").strip()
     if not pk_hex:
         raise ApiError("public key is required")
@@ -2171,8 +2279,11 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
 
     @app.post("/api/wallet/address")
     def api_wallet_address():
+        body = _json_body()
+        if body is None:
+            return jsonify({"error": "invalid request body"}), 400
         try:
-            ident = _wallet_identity(request.get_json(silent=True) or {})
+            ident = _wallet_identity(body)
         except ApiError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify({"address": ident["qaddress"],
@@ -2183,8 +2294,11 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
         if _rate_limited("challenge", 60, 600.0):
             return jsonify({"error":
                             "too many login requests; try again later"}), 429
+        body = _json_body()
+        if body is None:
+            return jsonify({"error": "invalid request body"}), 400
         try:
-            ident = _wallet_identity(request.get_json(silent=True) or {})
+            ident = _wallet_identity(body)
         except ApiError as exc:
             return jsonify({"error": str(exc)}), 400
         nonce = secrets.token_hex(16)
@@ -2207,7 +2321,9 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
 
     @app.post("/api/login")
     def api_login():
-        body = request.get_json(silent=True) or {}
+        body = _json_body()
+        if body is None:
+            return jsonify({"error": "invalid request body"}), 400
         if body.get("password") is not None \
                 and not body.get("signature"):
             if _rate_limited("password", 10, 900.0):
@@ -2248,6 +2364,8 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
                 raise ApiError("login request does not match the challenge",
                                400)
             sig = str(body.get("signature") or "").removeprefix("0x").strip()
+            if len(sig) > 131072:  # M14: largest PQ signature, with room
+                raise ApiError("invalid signature", 400)
             if not sig:
                 raise ApiError("signature is required", 400)
             ok = qsc_verify(bytes.fromhex(ident["pk"]),
@@ -2285,6 +2403,23 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
             core.challenges.pop(cid, None)
         session.clear()
         return jsonify({"ok": True})
+
+    def _json_body():
+        """Request JSON as a dict, or None for a non-object body.
+
+        A list/string/number body used to reach .get() and 500 (M14);
+        callers turn None into a 400. An empty body is {} as before.
+        """
+        body = request.get_json(silent=True)
+        if body is None:
+            return {}
+        return body if isinstance(body, dict) else None
+
+    def _body_or_400() -> dict:
+        body = _json_body()
+        if body is None:
+            raise ApiError("invalid request body", 400)
+        return body
 
     def run(fn):
         try:
@@ -2328,6 +2463,11 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
         return send_from_directory(WEB_DIR / "vendor", name)
 
     def wallet_app_open(fetch_intent, param):
+        # M13: unauthenticated and (for cb-open) makes an outbound
+        # fetch; rate-limit per IP like the login endpoints.
+        if _rate_limited("wallet-open", 30, 600.0):
+            return jsonify({"error":
+                            "too many requests; try again later"}), 429
         target = (request.args.get("url") or "").strip()
         parts = urllib.parse.urlsplit(target)
         host = (request.host or "").lower()
@@ -2338,8 +2478,10 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
             intent = fetch_intent(target)
         except ApiError as exc:
             return jsonify({"error": str(exc)}), exc.status
-        except Exception as exc:
-            return jsonify({"error": str(exc)}), 502
+        except Exception:
+            log.exception("wallet app link fetch failed")
+            return jsonify({"error": "could not get the wallet app "
+                                     "link"}), 502
         out = _rewrite_intent_fallback(
             intent, _missing_fallback_url(target, param))
         resp = jsonify({"url": out})
@@ -2373,7 +2515,7 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
         if denied is not None:
             return denied
         return run(lambda: core.create_swap(
-            request.get_json(silent=True) or {}, current_user()))
+            _body_or_400(), current_user()))
 
     @app.get("/api/swaps/<swap_id>")
     def api_swap(swap_id):
@@ -2390,7 +2532,7 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
             return jsonify({"error": "maker only"}), 403
         handlers = {"accept": core.accept,
                     "claim": lambda i: core.claim(
-                        i, user, request.get_json(silent=True) or {}),
+                        i, user, _body_or_400()),
                     "refund": lambda i: core.refund(i, user),
                     "settle": core.settle,
                     "cancel": lambda i: core.cancel(i, user)}
@@ -2406,7 +2548,7 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
         if denied is not None:
             return denied
         return run(lambda: core.submitted(
-            swap_id, request.get_json(silent=True) or {}, current_user()))
+            swap_id, _body_or_400(), current_user()))
 
     @app.post("/api/settings")
     def api_settings():
@@ -2416,7 +2558,7 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
         if not core.is_maker(current_user()):
             return jsonify({"error": "maker only"}), 403
         return run(lambda: {"settings": core.update_settings(
-            request.get_json(silent=True) or {})})
+            _body_or_400())})
 
     @app.post("/api/dev/fund")
     def api_fund():

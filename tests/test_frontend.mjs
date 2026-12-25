@@ -1433,7 +1433,15 @@ test("history shows one current step line, including a maker step", () => {
   assert.ok(!html.includes("Claim QSC"));
 });
 
-test("browser key derivation and swap secret hashes match the QSC node", async () => {
+test("browser key derivation and swap secret hashes match the QSC node", async (t) => {
+  // web/vendor/ is not in every checkout (it is deployed separately);
+  // skip rather than fail when the bundles are absent.
+  for (const f of ["vendor/qsc_pq.js", "vendor/bip39.js"]) {
+    if (!fs.existsSync(path.join(WEB, f))) {
+      t.skip(`web/${f} not present in this checkout`);
+      return;
+    }
+  }
   const ctx = vm.createContext({
     crypto: webcrypto, TextEncoder, TextDecoder, console,
   });
@@ -1469,4 +1477,27 @@ test("browser key derivation and swap secret hashes match the QSC node", async (
   const ok = await vm.runInContext(
     `QSC_BIP39.checksumOk(${JSON.stringify(m)}.split(" "))`, ctx);
   assert.equal(ok, true);
+});
+
+test("sha256 hash rule makes hash_qsc equal hash_eth (C1)", async () => {
+  // qsc_keys.js alone (no vendor bundles): when the server reports
+  // hash_rule "sha256" (SHA-256 timelock regime), the browser must
+  // send identical hashlocks so the maker can verify the link.
+  const ctx = vm.createContext({
+    crypto: webcrypto, TextEncoder, TextDecoder, console,
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  vm.runInContext(fs.readFileSync(path.join(WEB, "qsc_keys.js"), "utf8"),
+    ctx, { filename: "qsc_keys.js" });
+  const secret = "000102030405060708090a0b0c0d0e0f" +
+    "101112131415161718191a1b1c1d1e1f";
+  const sha = await vm.runInContext(
+    `QSC_KEYS.secretHashes("${secret}", "sha256")`, ctx);
+  assert.equal(sha.hash_qsc, sha.hash_eth);
+  assert.equal(sha.hash_qsc.length, 64);
+  const kec = await vm.runInContext(
+    `QSC_KEYS.secretHashes("${secret}", "keccak512")`, ctx);
+  assert.equal(kec.hash_qsc.length, 128);
+  assert.notEqual(kec.hash_qsc, kec.hash_eth);
 });

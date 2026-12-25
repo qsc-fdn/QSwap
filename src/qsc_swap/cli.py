@@ -53,12 +53,29 @@ def _build(args):
     return engine
 
 
+# Record fields that must never reach stdout/logs (M1): the swap
+# secret and the signed raw ETH lock tx. show/settle/refund/claim
+# print the record through _print, so redact centrally here.
+_REDACTED_FIELDS = {"secret_hex", "eth_lock_raw", "private_key",
+                    "secret_key"}
+
+
+def _redacted(obj):
+    if isinstance(obj, dict):
+        return {k: ("<redacted>" if k in _REDACTED_FIELDS and v
+                    else _redacted(v))
+                for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redacted(v) for v in obj]
+    return obj
+
+
 def _print(obj) -> None:
     if hasattr(obj, "__dict__") and not isinstance(obj, (dict, list)):
         from dataclasses import asdict
-        print(json.dumps(asdict(obj), default=str, indent=2))
+        print(json.dumps(_redacted(asdict(obj)), default=str, indent=2))
     else:
-        print(json.dumps(obj, default=str, indent=2))
+        print(json.dumps(_redacted(obj), default=str, indent=2))
 
 
 def _order_json(record) -> dict:
@@ -156,9 +173,11 @@ def cmd_maker_eth(args):
 def _check_cli_hash_link(hash_eth_hex, hash_qsc_hex) -> None:
     """Reject untrusted orders whose hashes cannot be linked.
 
-    QSC uses Keccak-512 after its hash fork and Ethereum uses SHA-256, so a
-    CLI maker cannot prove the two hashes share one secret. The web app
-    generates both hashes itself and marks them trusted.
+    Equal 32-byte hashes prove one secret (pre-fork, and again from
+    the QSC SHA-256 timelock activation). In the Keccak-512 regime a
+    CLI maker cannot prove the two hashes share one secret. Note the
+    engine additionally refuses a mismatched pair in the SHA-256
+    regime even with --trust-order-hashes.
     """
     try:
         he = bytes.fromhex(hash_eth_hex)
@@ -168,8 +187,10 @@ def _check_cli_hash_link(hash_eth_hex, hash_qsc_hex) -> None:
     if not (len(he) == 32 and len(hq) == 32 and he == hq):
         raise SystemExit(
             "cannot verify that the order hashlocks use one secret "
-            "(post-fork QSC Keccak-512 vs ETH SHA-256); pass "
-            "--trust-order-hashes only for a taker you trust")
+            "(Keccak-512 regime: QSC Keccak-512 vs ETH SHA-256; "
+            "equal SHA-256 hashes are required from the QSC SHA-256 "
+            "timelock activation); pass --trust-order-hashes only "
+            "for a taker you trust, and only below that activation")
 
 
 def o_readable(record) -> dict:
@@ -304,7 +325,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--order", required=True)
     s.add_argument("--order-out", default=None)
     s.add_argument("--trust-order-hashes", action="store_true",
-                   help="accept an order whose hashes cannot be linked")
+                   help="accept an order whose hashes cannot be linked "
+                   "(Keccak-512 regime only; refused for mismatched "
+                   "hashes once the SHA-256 timelock is active)")
     s.set_defaults(func=cmd_maker_eth)
 
     s = sub.add_parser("taker-qsc", parents=[g],
@@ -320,7 +343,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="QSC -> ETH: accept taker order and lock ETH")
     s.add_argument("--order", required=True)
     s.add_argument("--trust-order-hashes", action="store_true",
-                   help="accept an order whose hashes cannot be linked")
+                   help="accept an order whose hashes cannot be linked "
+                   "(Keccak-512 regime only; refused for mismatched "
+                   "hashes once the SHA-256 timelock is active)")
     s.set_defaults(func=cmd_maker_qsc)
 
     s = sub.add_parser("claim-eth", parents=[g])

@@ -51,7 +51,8 @@ class _PreparedTx:
 
 
 class FakeQsc:
-    def __init__(self, clock=None, keccak512_height=3200):
+    def __init__(self, clock=None, keccak512_height=3200,
+                 sha256_timelock_height=12000):
         self.height_value = 10
         self.locks = {}
         self.txs = []
@@ -59,6 +60,9 @@ class FakeQsc:
         self.balances = {}
         self.claim_fee = 1000
         self.keccak512_height = keccak512_height
+        # Node accepts a 32-byte SHA-256 secret_hash (length-tagged,
+        # alongside 64-byte Keccak-512) from this height; None = never.
+        self.sha256_timelock_height = sha256_timelock_height
         self.clock = clock
         self._seq = 0
         self._pending = {}
@@ -87,7 +91,12 @@ class FakeQsc:
             return hashlib.sha512(label).digest().hex()
         return hashlib.sha256(label).digest().hex()
 
-    def _hash(self, secret, at_height):
+    def _hash(self, secret, at_height, secret_hash=None):
+        # Length-tagged: a stored 32-byte hash is SHA-256, a 64-byte
+        # hash is Keccak-512, whatever the current height.
+        if secret_hash is not None:
+            return (sha256_bytes(secret) if len(secret_hash) == 32
+                    else keccak512_bytes(secret))
         if at_height >= self.keccak512_height:
             return keccak512_bytes(secret)
         return sha256_bytes(secret)
@@ -98,8 +107,14 @@ class FakeQsc:
             raise ValueError("unlock not in future")
         if refund_height <= unlock_height:
             raise ValueError("bad window")
-        if secret_hash and len(secret_hash) != (
-                64 if self.height_value >= self.keccak512_height else 32):
+        if self.height_value < self.keccak512_height:
+            allowed = (32,)
+        elif (self.sha256_timelock_height
+              and self.height_value >= self.sha256_timelock_height):
+            allowed = (32, 64)
+        else:
+            allowed = (64,)
+        if secret_hash and len(secret_hash) not in allowed:
             raise ValueError("wrong secret hash rule for this height")
         lock_id = self._next_id()
         self.locks[lock_id] = {
@@ -156,7 +171,8 @@ class FakeQsc:
             raise ValueError("only beneficiary may claim")
         if not (lock["unlock_height"] <= self.height_value < lock["refund_height"]):
             raise ValueError("outside claim window")
-        if self._hash(secret, lock["hash_at_height"]) != lock["secret_hash"]:
+        if self._hash(secret, lock["hash_at_height"],
+                      lock["secret_hash"]) != lock["secret_hash"]:
             raise ValueError("wrong secret")
         lock["status"] = "claimed"
         lock["secret_hex"] = secret.hex()

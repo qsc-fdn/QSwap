@@ -14,7 +14,8 @@ from eth_utils import to_checksum_address
 
 from .config import NATIVE_TOKEN
 from .crypto import (
-    SHOR_PER_QSC, blocks_for_seconds, eth_claim_margin_seconds,
+    SHOR_PER_QSC, blocks_for_seconds, cfg_qsc_hash_rule,
+    cfg_sha256_timelock_active, eth_claim_margin_seconds,
     eth_hashlock, eth_settle_margin_seconds, generate_secret,
     qsc_claim_margin_blocks, qsc_reveal_eth_margin_seconds,
     qsc_secret_hash, sha256_bytes, slow_qsc_block_seconds)
@@ -71,25 +72,88 @@ class SwapEngine:
             raise SwapError("QSC amount below minimum")
 
     def _qsc_hash(self, secret: bytes, height: int) -> bytes:
-        return qsc_secret_hash(secret, height, self.cfg.qsc_keccak512_height)
+        # Height regimes (crypto.cfg_qsc_hash_rule): SHA-256 before the
+        # Keccak-512 fork, Keccak-512 after it, and SHA-256 again once
+        # the SHA-256 timelock activation is qsc_confirmations deep.
+        # The rule is chosen at prepare/accept height; the lock lands
+        # at that height or later, so a SHA-256 lock is never offered
+        # to a node below activation.
+        if cfg_qsc_hash_rule(height, self.cfg) == "sha256":
+            return sha256_bytes(secret)
+        return qsc_secret_hash(secret, None,
+                               self.cfg.qsc_keccak512_height)
+
+    def _sha256_regime(self) -> bool:
+        """True in the verifiable SHA-256 regime at the current height.
+
+        Fails closed: if the height cannot be read the regime is not
+        assumed (the caller then gets the pre-activation behavior,
+        which refuses untrusted/unverifiable links).
+        """
+        try:
+            height = int(self.qsc.height())
+        except Exception:
+            return False
+        return cfg_sha256_timelock_active(height, self.cfg)
+
+    @staticmethod
+    def _check_qsc_address(address_hex, what: str = "QSC address") -> None:
+        """QSC addresses are 64 bytes; reject anything else (M5)."""
+        try:
+            raw = bytes.fromhex(
+                str(address_hex or "").strip().removeprefix("0x"))
+        except (ValueError, TypeError):
+            raise SwapError(f"invalid {what}")
+        if len(raw) != 64 or not any(raw):
+            raise SwapError(f"invalid {what} length")
+
+    @staticmethod
+    def _check_eth_address(address, what: str = "ETH address") -> None:
+        try:
+            to_checksum_address(str(address or ""))
+        except Exception:
+            raise SwapError(f"invalid {what}")
 
     def _verify_hash_link(self, hash_eth_hex: str, hash_qsc_hex: str,
                           trusted: bool = False) -> None:
         """Reject an order whose two hashlocks cannot be linked to one secret.
 
-        Before the QSC Keccak-512 fork both chains use SHA-256, so equal
-        hashes prove the link. At and after the fork QSC uses Keccak-512 and
-        Ethereum uses SHA-256; the responder cannot check the link. Only a
-        caller that generated both hashes from one secret (the web app, or a
-        trusted taker) may set ``trusted``.
+        Regimes, by QSC height at accept time:
+
+        * SHA-256 timelock active (activation + qsc_confirmations):
+          hash_qsc must be the same 32-byte SHA-256 as hash_eth.
+          Equality is verified here and a mismatched pair is refused
+          even when ``trusted`` is set -- the trusted path must not
+          become a way around the now-verifiable link (C1). This also
+          refuses Keccak-512 pairs prepared before activation but
+          accepted after it; the taker refunds its leg instead of the
+          maker locking against an unverifiable link.
+        * Before that (Keccak-512 regime): unchanged. Only a caller
+          that generated both hashes from one secret, or an explicitly
+          trusted taker, may set ``trusted``; otherwise equal 32-byte
+          hashes (pre-fork orders) are the only verifiable link.
         """
         try:
-            he = bytes.fromhex(hash_eth_hex)
-            hq = bytes.fromhex(hash_qsc_hex)
+            he = bytes.fromhex(
+                str(hash_eth_hex or "").strip().removeprefix("0x"))
+            hq = bytes.fromhex(
+                str(hash_qsc_hex or "").strip().removeprefix("0x"))
         except (ValueError, TypeError):
             raise SwapError("invalid hashlock")
         if len(he) != 32:
             raise SwapError("invalid ETH hashlock length")
+        if len(hq) not in (32, 64):
+            # M5: an empty/short QSC secret_hash must never reach a
+            # lock, trusted or not.
+            raise SwapError("invalid QSC hashlock length")
+        if self._sha256_regime():
+            if len(hq) == 32 and he == hq:
+                return
+            raise SwapError(
+                "QSC and ETH hashlocks do not match: since the QSC "
+                "SHA-256 timelock activation both hashlocks must be "
+                "the same SHA-256 hash; refusing to lock against an "
+                "unverifiable hash link")
         if trusted:
             return
         if len(hq) == 32 and he == hq:
@@ -470,6 +534,13 @@ class SwapEngine:
             secret_hex = ""
             h_eth = bytes.fromhex(hashes[0])
             h_qsc = bytes.fromhex(hashes[1])
+            # Server-authoritative: in the SHA-256 regime a mismatched
+            # client-supplied pair is refused here, before the taker
+            # locks anything, whatever the browser computed. Below
+            # activation this only checks hash lengths; the webapp's
+            # mainnet trusted-hash-link guard decides acceptance.
+            self._verify_hash_link(h_eth.hex(), h_qsc.hex(),
+                                   trusted=True)
         from .crypto import plan_timeouts_eth_to_qsc
         plan = plan_timeouts_eth_to_qsc(self.clock(), height, self.cfg)
         record = SwapRecord(
@@ -723,6 +794,8 @@ class SwapEngine:
                         taker_qsc, amount_eth_wei, amount_qsc_shor,
                         unlock_height, refund_height, trusted_hash_link,
                         expected_rate, eth_lock_tx) -> SwapRecord:
+        self._check_qsc_address(taker_qsc, "taker QSC address")
+        self._check_eth_address(taker_eth, "taker ETH address")
         existing = self._load_existing(hash_eth_hex)
         if existing is not None:
             self._check_existing_matches(
@@ -995,6 +1068,13 @@ class SwapEngine:
             secret_hex = ""
             h_eth = bytes.fromhex(hashes[0])
             h_qsc = bytes.fromhex(hashes[1])
+            # Server-authoritative: in the SHA-256 regime a mismatched
+            # client-supplied pair is refused here, before the taker
+            # locks anything, whatever the browser computed. Below
+            # activation this only checks hash lengths; the webapp's
+            # mainnet trusted-hash-link guard decides acceptance.
+            self._verify_hash_link(h_eth.hex(), h_qsc.hex(),
+                                   trusted=True)
         from .crypto import plan_timeouts_qsc_to_eth
         plan = plan_timeouts_qsc_to_eth(self.clock(), height, self.cfg)
         record = SwapRecord(
@@ -1187,6 +1267,8 @@ class SwapEngine:
                         taker_qsc, amount_eth_wei, amount_qsc_shor,
                         qsc_lock_tx, qsc_record_b64, t2_seconds, eth_token,
                         trusted_hash_link, expected_rate) -> SwapRecord:
+        self._check_qsc_address(taker_qsc, "taker QSC address")
+        self._check_eth_address(taker_eth, "taker ETH address")
         token = _norm_token(eth_token)
         existing = self._load_existing(hash_eth_hex)
         if existing is not None:
