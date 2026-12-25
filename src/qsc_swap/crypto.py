@@ -33,20 +33,99 @@ def eth_hashlock(secret: bytes) -> bytes:
     return sha256_bytes(secret)
 
 
+# QSC-Node accepts a 32-byte SHA-256 timelock secret_hash (length-tagged,
+# alongside the 64-byte Keccak-512 form) from this activation height
+# (SHA256_TIMELOCK_ACTIVATION_HEIGHT on the node side). From then on the
+# QSC hashlock can equal the Ethereum SHA-256 hashlock, so the hash link
+# is verifiable by equality and no trusted-hash-link opt-in is needed
+# (review C1). Config may override/disable it per profile; see config.py.
+DEFAULT_SHA256_TIMELOCK_HEIGHT = 12000
+
+
+def sha256_timelock_active(height: int | None,
+                           sha256_timelock_height: int | None,
+                           margin_blocks: int = 0) -> bool:
+    """True when a lock prepared at ``height`` may use SHA-256.
+
+    The rule is evaluated at lock creation/accept time, not at the
+    height the lock eventually lands: heights only move forward, so a
+    lock prepared at or above ``activation + margin`` also lands at or
+    above activation. The margin (callers pass ``qsc_confirmations``)
+    keeps a shallow reorg or a stale height report from putting a
+    SHA-256 lock in front of a node that has not activated it yet;
+    such a lock would be rejected, never silently mis-hashed. Below
+    the threshold callers keep the Keccak-512 rule exactly as before.
+    ``None``/0 activation disables the SHA-256 timelock entirely.
+    """
+    if height is None or not sha256_timelock_height:
+        return False
+    return int(height) >= int(sha256_timelock_height) + max(
+        0, int(margin_blocks))
+
+
+def qsc_hash_rule(height: int, keccak512_height: int,
+                  sha256_timelock_height: int | None = None,
+                  margin_blocks: int = 0) -> str:
+    """Which hash a QSC lock prepared at ``height`` must carry.
+
+    SHA-256 below the Keccak-512 fork, Keccak-512 from the fork until
+    the SHA-256 timelock activation (plus margin), then SHA-256 again
+    so it equals the Ethereum hashlock.
+    """
+    if sha256_timelock_active(height, sha256_timelock_height,
+                              margin_blocks):
+        return "sha256"
+    return "keccak512" if int(height) >= int(keccak512_height) else "sha256"
+
+
+def cfg_sha256_timelock_height(cfg) -> int | None:
+    """Configured SHA-256 timelock activation (default 12000).
+
+    ``None``/0 in the config disables it. A config object without the
+    attribute (older test doubles) gets the agreed default.
+    """
+    value = getattr(cfg, "qsc_sha256_timelock_height",
+                    DEFAULT_SHA256_TIMELOCK_HEIGHT)
+    if not value:
+        return None
+    return int(value)
+
+
+def cfg_qsc_hash_rule(height: int, cfg) -> str:
+    """Hash rule at ``height`` for a network config.
+
+    The safety margin is the profile's QSC confirmation depth: the
+    SHA-256 rule only starts once activation is that many blocks deep.
+    """
+    return qsc_hash_rule(
+        height, int(cfg.qsc_keccak512_height),
+        cfg_sha256_timelock_height(cfg),
+        margin_blocks=int(getattr(cfg, "qsc_confirmations", 0) or 0))
+
+
+def cfg_sha256_timelock_active(height: int | None, cfg) -> bool:
+    """True when ``height`` is in the verifiable SHA-256 regime."""
+    return sha256_timelock_active(
+        height, cfg_sha256_timelock_height(cfg),
+        margin_blocks=int(getattr(cfg, "qsc_confirmations", 0) or 0))
+
+
 def qsc_secret_hash(secret: bytes, height: int | None = None,
-                    keccak512_height: int = 0) -> bytes:
+                    keccak512_height: int = 0,
+                    sha256_timelock_height: int | None = None,
+                    margin_blocks: int = 0) -> bytes:
     """QSC timelock secret hash for a lock created at ``height``.
 
-    QSC uses SHA-256 below its Keccak-512 fork height and Keccak-512 at or
-    above it. Pass ``height=None`` only for a post-fork lock.
+    See qsc_hash_rule for the height regimes. Pass ``height=None``
+    only for a post-fork Keccak-512 lock (e.g. checking a revealed
+    secret against a stored hash, where callers also accept SHA-256).
     """
-    if height is None or int(height) >= int(keccak512_height):
+    if height is None:
         return keccak512_bytes(secret)
-    return sha256_bytes(secret)
-
-
-def qsc_hash_rule(height: int, keccak512_height: int) -> str:
-    return "keccak512" if int(height) >= int(keccak512_height) else "sha256"
+    if qsc_hash_rule(height, keccak512_height, sha256_timelock_height,
+                     margin_blocks) == "sha256":
+        return sha256_bytes(secret)
+    return keccak512_bytes(secret)
 
 
 def blocks_for_seconds(seconds: int, block_interval: int, margin_blocks: int = 0) -> int:
@@ -95,14 +174,20 @@ def _qsc_unlock_height(qsc_height: int, cfg, t2_seconds: int) -> int:
     return int(qsc_height) + blocks
 
 
-def hash_link_rule(height: int, keccak512_height: int) -> str:
+def hash_link_rule(height: int, keccak512_height: int,
+                   sha256_timelock_height: int | None = None,
+                   margin_blocks: int = 0) -> str:
     """How two hashlocks can be linked at the QSC lock height.
 
-    Before the Keccak-512 fork both chains use SHA-256, so equal hashes prove
-    one secret. After the fork QSC uses Keccak-512 and Ethereum uses SHA-256;
-    the responder cannot check the link without the secret.
+    ``"sha256"`` (before the Keccak-512 fork, and again from the
+    SHA-256 timelock activation plus margin) means both chains use
+    SHA-256, so equal 32-byte hashes prove one secret and the link is
+    verifiable. ``"keccak512"`` means QSC uses Keccak-512 while
+    Ethereum uses SHA-256; the responder cannot check the link
+    without the secret and must not accept it untrusted.
     """
-    return qsc_hash_rule(height, keccak512_height)
+    return qsc_hash_rule(height, keccak512_height,
+                         sha256_timelock_height, margin_blocks)
 
 
 def plan_timeouts_eth_to_qsc(now_unix: int, qsc_height: int, cfg,

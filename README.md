@@ -4,7 +4,16 @@ Implements the first phases of [PLAN.md](PLAN.md): one secret, two hashes.
 
 - Ethereum lock: `SHA-256(secret)` in QuantaSwap's `HTLCv3` contract.
 - QSC lock: `Keccak-512(secret)` in QSC's native timelock (after the hash fork),
-  `SHA-256(secret)` before it.
+  `SHA-256(secret)` before it, and `SHA-256(secret)` again from the QSC
+  SHA-256 timelock activation (`qsc_sha256_timelock_height`, default 12000,
+  plus the profile's `qsc_confirmations` as a safety margin). From that
+  height both hashlocks are the same SHA-256, so the maker verifies the
+  hash link by equality and browser-secret swaps need no trusted-hash-link
+  opt-in on mainnet; a mismatched pair is refused even with the opt-in.
+  Below that height the Keccak-512 rule and the mainnet guard are unchanged.
+  The rule is chosen at lock prepare/accept height (locks land at that
+  height or later, so a SHA-256 lock is never offered below activation);
+  `QSC_SWAP_SHA256_TIMELOCK_HEIGHT=0` disables the SHA-256 rule.
 - No QSC consensus change. The CLI uses a simple quote and out-of-band JSON
   order exchange with one first-party maker.
 
@@ -250,6 +259,26 @@ post-fork seed back to 64 bytes, so escrows stay normal 64-byte account
 addresses. The helper now only checks that the escrow address is 64 bytes, and
 the QSC-side tests cover post-fork lock, claim and refund with a 64-byte
 Keccak-512 hash.
+
+### Revoking old ERC-20 allowances
+
+Approvals are exact-amount, but an older unlimited approval persists
+until revoked. `scripts/revoke_allowances.py` lists the maker
+wallet's USDC/USDT allowances to the HTLCv3 and Garden spender
+contracts from `config/networks.json` (dry-run by default) and sends
+`approve(spender, 0)` only with `--execute`; `--network` is required
+and the RPC chain id is checked against the profile first:
+
+```sh
+PYTHONPATH=src python3 scripts/revoke_allowances.py --network mainnet
+PYTHONPATH=src python3 scripts/revoke_allowances.py --network mainnet --execute
+```
+
+The maker key comes from `--key-file` or `MAKER_ETH_PRIVATE_KEY` /
+`ETH_PRIVATE_KEY` and is never printed; `--owner 0x...` allows a
+keyless dry run. Note `/api/status` only exposes the ETH RPC origin
+(never a keyed URL), so the browser wallet needs an RPC endpoint
+whose origin works keylessly.
 
 ## Setup
 
