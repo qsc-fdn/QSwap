@@ -10,6 +10,7 @@ import base64
 import json
 import logging
 import os
+import ipaddress
 import threading
 import time
 from dataclasses import dataclass
@@ -180,6 +181,34 @@ class _PubKey:
         self.pk = bytes(pk)
 
 
+def _channel_options(target: str):
+    """gRPC channel options for a node target.
+
+    Loopback targets must never go through an HTTP proxy: environments
+    that export http_proxy for egress (CI sandboxes, corporate hosts)
+    otherwise route 127.0.0.1 gRPC through the proxy, which answers
+    with non-HTTP/2 bytes and breaks the channel. gRPC's own
+    no_proxy handling is not reliable across builds, so disable the
+    proxy explicitly for loopback only; remote targets keep the
+    ambient proxy behaviour.
+    """
+    host = str(target).strip()
+    if "://" in host:
+        host = host.split("://", 1)[1]
+    host = host.split("/", 1)[0]
+    if host.startswith("["):
+        host = host[1:].split("]", 1)[0]
+    else:
+        host = host.rsplit(":", 1)[0] if ":" in host else host
+    loopback = host.lower() in ("localhost",)
+    if not loopback:
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = False
+    return [("grpc.enable_http_proxy", 0)] if loopback else []
+
+
 class QscChain:
     """Adapter over a QSC node's public gRPC API plus QSC_node tx classes."""
 
@@ -235,14 +264,15 @@ class QscChain:
                 root_certs = Path(tls_ca_file).read_bytes()
             credentials = grpc.ssl_channel_credentials(
                 root_certificates=root_certs)
-            options = []
+            options = _channel_options(target)
             if tls_server_name:
                 options.append(
                     ("grpc.ssl_target_name_override", tls_server_name))
             self._channel = grpc.secure_channel(
                 target, credentials, options=options or None)
         else:
-            self._channel = grpc.insecure_channel(target)
+            self._channel = grpc.insecure_channel(
+                target, options=_channel_options(target) or None)
         self._pin_checked = False
         self._pin_lock = threading.Lock()
         self._stub = qsc_pb2_grpc.PublicAPIStub(self._channel)

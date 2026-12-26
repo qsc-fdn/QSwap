@@ -98,6 +98,7 @@ def test_direction_a_happy_path_on_devnet(dev, tmp_path):
     assert qsc_after_lock["maker_qsc"] == before["maker_qsc"] - QSC_AMOUNT
     assert qsc_after_lock["taker_token"] == before["taker_token"] - USDC_AMOUNT
 
+    secret_hex = rec.secret_hex
     dev.wait_qsc_height(mrec.qsc_unlock_height)
     rec = taker.store.load(rec.id)
     taker.taker_claim_qsc(rec, mrec.qsc_lock_tx, mrec.qsc_lock_record_b64)
@@ -105,13 +106,13 @@ def test_direction_a_happy_path_on_devnet(dev, tmp_path):
     info = dev.qsc.lock_status(mrec.qsc_lock_tx,
                                record_b64=mrec.qsc_lock_record_b64)
     assert info.status == "claimed"
-    assert info.secret_hex == rec.secret_hex
+    assert info.secret_hex == secret_hex
 
     settled = maker.maker_settle_a(mrec)
     assert settled.status == "complete"
     swap = dev.eth.get_swap(rec.hash_eth_hex)
     assert swap.status == "claimed"
-    assert swap.preimage.removeprefix("0x") == rec.secret_hex
+    assert swap.preimage.removeprefix("0x") == secret_hex
 
     after = dev.balances(token)
     assert after["taker_qsc"] - before["taker_qsc"] >= QSC_AMOUNT
@@ -137,11 +138,12 @@ def test_direction_b_happy_path_on_devnet(dev, tmp_path):
     assert mrec.eth_lock_tx
     assert dev.eth.get_swap(rec.hash_eth_hex).status == "open"
 
+    secret_hex = rec.secret_hex
     taker.taker_claim_eth(rec)
     assert rec.status == "complete"
     swap = dev.eth.get_swap(rec.hash_eth_hex)
     assert swap.status == "claimed"
-    assert swap.preimage.removeprefix("0x") == rec.secret_hex
+    assert swap.preimage.removeprefix("0x") == secret_hex
 
     dev.wait_qsc_height(rec.qsc_unlock_height)
     settled = maker.maker_settle_b(mrec)
