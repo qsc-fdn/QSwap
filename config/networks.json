@@ -151,7 +151,7 @@
     "qsc_confirmations": 5,
     "min_eth_wei": "1000000000000000",
     "min_qsc_shor": "1000000000",
-    "t1_seconds": 7200,
+    "t1_seconds": 9000,
     "t2_seconds": 3600,
     "qsc_confirm_margin_blocks": 12,
     "gas_topup_shor": "10000000000",

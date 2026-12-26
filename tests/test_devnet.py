@@ -1094,3 +1094,69 @@ def test_api_validation_and_ownership(dev, tmp_path):
     assert res.status_code == 404
     res = other.post(f"/api/swaps/{sid}/claim")
     assert res.status_code == 403
+
+
+def test_api_browser_post_fork_keccak512_swap_on_devnet(dev, tmp_path):
+    """Browser-secret swap on a devnet at/after the Keccak-512 fork.
+
+    A fresh devnet from ``run_devnet_tests.py`` starts at height 0, so
+    the other devnet tests only see the SHA-256 rule and this one skips.
+    Point the env at a devnet past ``qsc_keccak512_height`` (for example
+    a long-running one) to run it: the browser hash rule is Keccak-512
+    (128 hex) and an old 32-byte hash_qsc must be refused.
+    """
+    fork = int(dev.cfg.qsc_keccak512_height)
+    height = dev.qsc.height()
+    if height < fork:
+        pytest.skip(f"devnet height {height} is before the Keccak-512 "
+                    f"fork {fork}")
+    _app, core, client = _webapp(dev, tmp_path, require_login=True)
+    _login_qsc(client, dev.browser_qsc)
+    token = dev.token_by_symbol("USDT")
+    before = dev.balances(token)
+    secret = os.urandom(32)
+    h_eth = eth_hashlock(secret).hex()
+    h_qsc = qsc_secret_hash(secret, height, fork).hex()
+    h_qsc_old = qsc_secret_hash(secret, height, height + 1).hex()
+    assert len(h_qsc) == 128 and len(h_qsc_old) == 64
+
+    # The pre-fork SHA-256 QSC hash is refused at this height.
+    res = client.post("/api/swaps", json={
+        "direction": "qsc_to_eth", "amount": "1000", "eth_asset": "USDT",
+        "taker_eth": dev.browser_eth.address,
+        "hash_eth": h_eth, "hash_qsc": h_qsc_old})
+    assert res.status_code == 400, res.get_json()
+    assert "invalid swap secret hash" in res.get_json()["error"]
+
+    # The Keccak-512 browser flow completes both legs.
+    res = client.post("/api/swaps", json={
+        "direction": "qsc_to_eth", "amount": "1000", "eth_asset": "USDT",
+        "taker_eth": dev.browser_eth.address,
+        "hash_eth": h_eth, "hash_qsc": h_qsc})
+    assert res.status_code == 200, res.get_json()
+    view = res.get_json()
+    sid = view["id"]
+    rec = core._load(core.taker.store, sid)
+    assert rec.secret_hex == ""
+    sig = dev.sign_qsc_request(dev.browser_qsc, view["tx_request"])
+    res = client.post(f"/api/swaps/{sid}/submitted",
+                      json={"kind": "lock_qsc", "signature": sig})
+    assert res.status_code == 200, res.get_json()
+    core._worker_cycle()                     # maker locks USDT
+    res = client.post(f"/api/swaps/{sid}/claim",
+                      json={"secret": secret.hex()})
+    assert res.status_code == 200, res.get_json()
+    req = res.get_json()["tx_request"]
+    assert req["kind"] == "claim_eth"
+    tx = dev.send_eth_request(dev.browser_eth, req, "claim")
+    res = client.post(f"/api/swaps/{sid}/submitted",
+                      json={"kind": "claim_eth", "tx": tx})
+    assert res.status_code == 200, res.get_json()
+    view = client.get(f"/api/swaps/{sid}").get_json()
+    dev.wait_qsc_height(view["qsc_unlock_height"])
+    core._worker_cycle()                     # maker claims QSC
+    view = client.get(f"/api/swaps/{sid}").get_json()
+    assert view["status"] == "complete"
+    after = dev.balances(token)
+    assert after["browser_token"] - before["browser_token"] == USDT_AMOUNT
+    assert before["browser_qsc"] - after["browser_qsc"] >= QSC_AMOUNT

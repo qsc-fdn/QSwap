@@ -442,6 +442,9 @@ pytest comes from the `dev` extra / `requirements.lock` (see Setup):
 
 ### Devnet integration tests
 
+Before starting or testing on a devnet (manual devnet-live web app, MetaMask,
+funded test accounts), read `docs/DEVNET_TESTING.md`.
+
 `tests/test_devnet.py` runs the swap engine and the web API against two real
 local chains:
 

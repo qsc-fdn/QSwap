@@ -181,6 +181,9 @@ class _PubKey:
         self.pk = bytes(pk)
 
 
+_GRPC_MAX_MESSAGE_BYTES = 64 * 1024 * 1024
+
+
 def _channel_options(target: str):
     """gRPC channel options for a node target.
 
@@ -206,7 +209,16 @@ def _channel_options(target: str):
             loopback = ipaddress.ip_address(host).is_loopback
         except ValueError:
             loopback = False
-    return [("grpc.enable_http_proxy", 0)] if loopback else []
+    # GetAddressState for a busy address grows with its history (a
+    # long-running devnet validator already returns ~10 MB).  The gRPC
+    # default 4 MB receive limit then fails with RESOURCE_EXHAUSTED,
+    # which looks like a rate limit.  Allow large replies on every
+    # target (loopback and remote).
+    options = [("grpc.max_receive_message_length", _GRPC_MAX_MESSAGE_BYTES),
+               ("grpc.max_send_message_length", _GRPC_MAX_MESSAGE_BYTES)]
+    if loopback:
+        options.append(("grpc.enable_http_proxy", 0))
+    return options
 
 
 class QscChain:
@@ -549,14 +561,21 @@ class QscChain:
                                    if height >= scheme_tag_activation_height()
                                    else 0)
             pb.version = tx_version_at(height)
-            # Size the fee with a placeholder signature of the real length.
+            # Size the fee with a placeholder signature of the real length
+            # and the 64-byte transaction hash that submit_signed adds after
+            # signing. Both fields count toward tx.size, and after
+            # PARAMETER_FIX_ACTIVATION_HEIGHT the miner skips any tx whose
+            # fee is below base_fee * size (as "free"), so a fee sized
+            # without them never gets mined.
             pb.signature = b"\x00" * sig_len
+            pb.transaction_hash = b"\x00" * 64
             tx = _fresh_tx(tx)
             needed = base_fee * int(tx.size)
             if fee >= needed:
                 break
             fee = needed
         tx.pbdata.signature = b""
+        tx.pbdata.transaction_hash = b""
         tx = _fresh_tx(tx)
         return tx, tx.get_signable_hash(chain_id), chain_id
 

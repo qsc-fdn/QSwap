@@ -1,3 +1,4 @@
+import base64
 import json
 
 from qsc.core import pos
@@ -12,15 +13,16 @@ from qsc_swap.qsc_side import generate_qsc_key
 
 
 class FakeStub:
-    def __init__(self, height=1000):
+    def __init__(self, height=1000, base_fee=0):
         self.height = height
+        self.base_fee = base_fee
         self.sent = []
         self.nonce = 0
         self.txs = {}
 
     def GetNodeState(self, req, timeout=None):
         return qsc_pb2.GetNodeStateResp(info=qsc_pb2.NodeInfo(
-            block_height=self.height, base_fee=0,
+            block_height=self.height, base_fee=self.base_fee,
             network_id="QSC Mainnet"))
 
     def GetAddressState(self, req, timeout=None):
@@ -368,9 +370,34 @@ def test_qsc_wait_tx_does_not_block_other_sends():
 
 
 def test_loopback_grpc_disables_http_proxy():
-    from qsc_swap.qsc_side import _channel_options
+    from qsc_swap.qsc_side import _GRPC_MAX_MESSAGE_BYTES, _channel_options
+    sizes = [("grpc.max_receive_message_length", _GRPC_MAX_MESSAGE_BYTES),
+             ("grpc.max_send_message_length", _GRPC_MAX_MESSAGE_BYTES)]
+    assert _GRPC_MAX_MESSAGE_BYTES >= 64 * 1024 * 1024
     for target in ("127.0.0.1:19509", "localhost:19509", "[::1]:19509",
                    "127.0.0.5:1"):
-        assert _channel_options(target) == [("grpc.enable_http_proxy", 0)]
+        assert _channel_options(target) == sizes + [
+            ("grpc.enable_http_proxy", 0)]
     for target in ("node.example.com:19509", "203.0.113.7:19509"):
-        assert _channel_options(target) == []
+        assert _channel_options(target) == sizes
+
+
+def test_browser_prepare_fee_covers_signed_tx_size():
+    # After PARAMETER_FIX_ACTIVATION_HEIGHT the base fee is at least 1 shor
+    # per byte and the miner skips a tx whose fee is below base_fee * size.
+    # submit_signed adds a 32-byte transaction_hash after signing, so the
+    # prepared fee must cover that size too or the tx never gets mined
+    # (it sits in the pool until the stale check drops it).
+    key = generate_qsc_key("ml_dsa_44")
+    qsc = _chain()
+    qsc._stub = FakeStub(height=6100, base_fee=1)
+    qsc._chain_id = b"QSC Mainnet" + b"\x01" * 64
+    req = qsc.prepare_create_lock(
+        key.pk, key.scheme, key.address, 1000, 6200, 6300,
+        qsc_secret_hash(b"s" * 32, 6200, keccak512_height=3200))
+    pb = qsc_pb2.Transaction()
+    pb.ParseFromString(base64.b64decode(req["tx"]))
+    pb.signature = key.sign(bytes.fromhex(req["hash"]))
+    pb.transaction_hash = b"\x11" * 64   # QSC tx hash is 64 bytes
+    tx = Transaction.from_pbdata(pb)
+    assert int(tx.fee) >= 1 * int(tx.size)

@@ -870,3 +870,52 @@ def test_taker_claim_rejects_qsc_window_too_late_vs_eth_deadline(tmp_path):
         taker.taker_claim_qsc(rec, lock_id, lock_b64)
     assert qsc.locks[lock_id]["status"] == "open"
     assert rec.qsc_claim_tx is None
+
+
+def _mainnet_direction_a_after_confirmations(tmp_path, t1_seconds):
+    """Mainnet direction A with the maker's 32-ETH-confirmation wait."""
+    from dataclasses import replace
+    from decimal import Decimal
+
+    cfg = replace(load_config("mainnet"), t1_seconds=t1_seconds)
+    clock = Clock()
+    qsc = FakeQsc(clock=clock)
+    eth = FakeEth(clock)
+    taker_qsc, maker_qsc = FakeQscKey(1), FakeQscKey(2)
+    taker_eth = FakeEthKey("0x" + "a" * 40)
+    maker_eth = FakeEthKey("0x" + "b" * 40)
+    for tok in cfg.eth_tokens.values():
+        eth.token_balances[(tok.address.lower(),
+                            maker_eth.address.lower())] = 10 ** 12
+        eth.token_balances[(tok.address.lower(),
+                            taker_eth.address.lower())] = 10 ** 12
+    taker = SwapEngine(qsc, eth, SwapStore(tmp_path / "taker"), cfg,
+                       qsc_key=taker_qsc, eth_key=taker_eth, clock=clock)
+    maker = SwapEngine(qsc, eth, SwapStore(tmp_path / "maker"), cfg,
+                       qsc_key=maker_qsc, eth_key=maker_eth, clock=clock)
+    usdc = cfg.eth_tokens["USDC"].address
+    rec = taker.taker_lock_eth(105_000_000, 1_000_000_000_000,
+                               maker_eth.address, maker_qsc.address.hex(),
+                               eth_token=usdc)
+    # The maker only locks QSC once the taker's ETH lock has 32
+    # confirmations: 31 more 12 s blocks after the block that holds it.
+    eth.swaps[rec.hash_eth_hex]["confirmations"] = cfg.eth_confirmations
+    clock.now += 32 * 12
+    qsc.height_value += (32 * 12) // cfg.qsc_block_interval
+    order = _order(rec)
+    order["expected_rate"] = Decimal("0.105")
+    return maker.maker_lock_qsc(**order)
+
+
+def test_mainnet_direction_a_accepts_after_eth_confirmations(tmp_path):
+    # Shipped mainnet T1 fits the 32-confirmation wait plus the slow-block
+    # QSC window: the maker locks QSC after the ETH lock is final.
+    maker_rec = _mainnet_direction_a_after_confirmations(tmp_path, 9000)
+    assert maker_rec.status != "failed"
+
+
+def test_mainnet_old_t1_refused_after_eth_confirmations(tmp_path):
+    # 7200 s T1 left less room than 32 ETH confirmations need: the maker
+    # refused every order ("ETH lock expires too soon"). Pin that reason.
+    with pytest.raises(SwapError, match="expires too soon"):
+        _mainnet_direction_a_after_confirmations(tmp_path, 7200)
