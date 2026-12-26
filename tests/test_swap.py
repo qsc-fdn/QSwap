@@ -56,17 +56,24 @@ def test_direction_a_happy_path(tmp_path):
                                maker.eth_key.address, maker.qsc_key.address.hex())
     assert eth.get_swap(rec.hash_eth_hex).status == "open"
     qsc.balances[taker.qsc_key.address] = 0
+    secret = rec.secret_hex
     maker_rec = maker.maker_lock_qsc(**_order(rec))
     assert qsc.locks[maker_rec.qsc_lock_tx]["beneficiary"] == taker.qsc_key.address
-    assert qsc.topups and qsc.topups[0][0] == taker.qsc_key.address
+    # M7: no top-up before the claim window opens.
+    assert qsc.topups == []
     qsc.height_value = max(qsc.height_value, rec.qsc_unlock_height)
+    maker.maker_settle_a(maker_rec)  # poll pays the delayed top-up
+    assert qsc.topups and qsc.topups[0][0] == taker.qsc_key.address
     taker.taker_claim_qsc(rec, maker_rec.qsc_lock_tx,
                           maker_rec.qsc_lock_record_b64)
     assert qsc.locks[maker_rec.qsc_lock_tx]["status"] == "claimed"
     settled = maker.maker_settle_a(maker_rec)
     assert settled.status == "complete"
     assert eth.get_swap(rec.hash_eth_hex).status == "claimed"
-    assert settled.secret_hex == rec.secret_hex
+    # M1: terminal records keep the hash, not the secret.
+    assert settled.secret_hex == "" and rec.secret_hex == ""
+    assert settled.hash_eth_hex == rec.hash_eth_hex
+    assert secret not in str(settled.events)
 
 
 def test_direction_a_accept_after_planned_unlock_moves_window(tmp_path):
@@ -209,7 +216,7 @@ def test_direction_b_happy_path(tmp_path):
     settled = maker.maker_settle_b(maker_rec)
     assert settled.status == "complete"
     assert qsc.locks[rec.qsc_lock_tx]["status"] == "claimed"
-    assert settled.secret_hex == rec.secret_hex
+    assert settled.secret_hex == ""  # wiped on terminal settle (M1)
 
 
 def test_direction_b_maker_refunds_eth(tmp_path):
@@ -529,6 +536,8 @@ def test_maker_lock_qsc_keeps_record_when_gas_topup_fails(tmp_path):
     qsc.transfer = boom
     maker_rec = maker.maker_lock_qsc(**_order(rec))
     assert maker_rec.qsc_lock_tx
+    qsc.height_value = maker_rec.qsc_unlock_height
+    maker.maker_settle_a(maker_rec)
     assert maker_rec.gas_topup_tx is None
     assert "gas top-up pending" in maker_rec.events[-1]["text"]
 
@@ -540,6 +549,8 @@ def test_maker_lock_qsc_skips_topup_when_taker_has_claim_fee(tmp_path):
                                maker.eth_key.address, maker.qsc_key.address.hex())
     qsc.balances[taker.qsc_key.address] = qsc.claim_fee
     maker_rec = maker.maker_lock_qsc(**_order(rec))
+    qsc.height_value = maker_rec.qsc_unlock_height
+    maker.maker_settle_a(maker_rec)
     assert maker_rec.gas_topup_tx is None
     assert maker_rec.gas_topup_skipped is True
     assert qsc.topups == []
@@ -552,6 +563,9 @@ def test_maker_lock_qsc_tops_up_only_the_claim_fee_shortfall(tmp_path):
                                maker.eth_key.address, maker.qsc_key.address.hex())
     qsc.balances[taker.qsc_key.address] = 400
     maker_rec = maker.maker_lock_qsc(**_order(rec))
+    assert qsc.topups == []  # delayed until unlock (M7)
+    qsc.height_value = maker_rec.qsc_unlock_height
+    maker.maker_settle_a(maker_rec)
     assert maker_rec.gas_topup_tx
     assert qsc.topups[-1] == (taker.qsc_key.address, 600)
 
@@ -572,6 +586,9 @@ def test_maker_lock_qsc_double_accept_locks_once(tmp_path):
     second = maker.maker_lock_qsc(**_order(rec))
     assert second.qsc_lock_tx == first.qsc_lock_tx
     assert list(qsc.locks) == [first.qsc_lock_tx]
+    qsc.height_value = first.qsc_unlock_height
+    maker.maker_settle_a(first)
+    maker.maker_settle_a(first)
     assert len(qsc.topups) == 1
 
 

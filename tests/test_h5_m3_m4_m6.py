@@ -357,6 +357,7 @@ def test_settle_a_claimed_no_secret_alerts_then_recovers(tmp_path):
                                maker.qsc_key.address.hex())
     maker_rec = maker.maker_lock_qsc(**_order(rec))
     qsc.height_value = maker_rec.qsc_unlock_height
+    secret = rec.secret_hex  # wiped from the record on claim (M1)
     taker.taker_claim_qsc(rec, maker_rec.qsc_lock_tx,
                           maker_rec.qsc_lock_record_b64)
     # Node index loses the secret: settle must surface, not sit silent.
@@ -370,7 +371,7 @@ def test_settle_a_claimed_no_secret_alerts_then_recovers(tmp_path):
     out = maker.maker_settle_a(maker_rec)
     assert out.settle_attempts == 2
     # Secret becomes available again: recovery completes the settle.
-    qsc.locks[maker_rec.qsc_lock_tx]["secret_hex"] = rec.secret_hex
+    qsc.locks[maker_rec.qsc_lock_tx]["secret_hex"] = secret
     out = maker.maker_settle_a(maker_rec)
     assert out.status == "complete"
     assert out.settle_state == ""
@@ -409,13 +410,14 @@ def test_settle_b_claimed_no_secret_alerts_then_recovers(tmp_path):
         rec.amount_eth_wei, rec.amount_qsc_shor, rec.qsc_lock_tx,
         rec.qsc_lock_record_b64)
     qsc.height_value = max(qsc.height_value, rec.qsc_unlock_height)
+    secret = rec.secret_hex  # wiped from the record on claim (M1)
     taker.taker_claim_eth(rec)
     eth.swaps[rec.hash_eth_hex]["preimage"] = "0x" + "0" * 64
     eth.tx_info.clear()
     out = maker.maker_settle_b(maker_rec)
     assert out.status != "complete"
     assert out.settle_state == "claimed_no_secret"
-    eth.swaps[rec.hash_eth_hex]["preimage"] = "0x" + rec.secret_hex
+    eth.swaps[rec.hash_eth_hex]["preimage"] = "0x" + secret
     out = maker.maker_settle_b(maker_rec)
     assert out.status == "complete"
     assert out.settle_state == ""
