@@ -40,6 +40,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -137,10 +138,76 @@ def _wait_rpc(url: str, what: str, timeout: float = 90.0) -> None:
     raise SystemExit(f"{what} at {url} not ready after {timeout}s: {last}")
 
 
-def _qsc_ready(rpc_host: str, rpc_port: int, timeout: float = 90.0) -> None:
+class _UnixGrpcBridge:
+    """Forward a Unix socket to the devnet node's loopback gRPC port.
+
+    Some sandboxed environments intercept AF_INET6 connects (gRPC's
+    dual-stack socket for 127.0.0.1) and answer with non-HTTP/2 bytes,
+    while plain AF_INET and Unix sockets pass through. Bridging via a
+    Unix socket keeps devnet tests working there and is harmless
+    elsewhere.
+    """
+
+    def __init__(self, sock_path: Path, host: str, port: int):
+        self.sock_path = sock_path
+        self.host = host
+        self.port = port
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._srv.bind(str(sock_path))
+        self._srv.listen(50)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    @property
+    def target(self) -> str:
+        return f"unix://{self.sock_path}"
+
+    def start(self):
+        self._thread.start()
+
+    def _serve(self):
+        while True:
+            try:
+                client, _ = self._srv.accept()
+            except OSError:
+                return
+            try:
+                upstream = socket.create_connection((self.host, self.port))
+            except OSError:
+                client.close()
+                continue
+            for src, dst in ((client, upstream), (upstream, client)):
+                threading.Thread(target=self._pipe, args=(src, dst),
+                                 daemon=True).start()
+
+    @staticmethod
+    def _pipe(src, dst):
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for sock in (src, dst):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def close(self):
+        try:
+            self._srv.close()
+        except OSError:
+            pass
+        self.sock_path.unlink(missing_ok=True)
+
+
+def _qsc_ready(target: str, timeout: float = 90.0) -> None:
     code = (
         "import sys; from qsc_swap.qsc_side import QscChain; "
-        f"q = QscChain('{rpc_host}:{rpc_port}', keccak512_height=3200, "
+        f"q = QscChain({target!r}, keccak512_height=3200, "
         "confirmations=1); print(q.height())")
     deadline = time.time() + timeout
     last = None
@@ -151,7 +218,7 @@ def _qsc_ready(rpc_host: str, rpc_port: int, timeout: float = 90.0) -> None:
             return
         last = (res.stderr or res.stdout).strip()[-300:]
         time.sleep(0.5)
-    raise SystemExit(f"QSC devnet at {rpc_host}:{rpc_port} not ready: {last}")
+    raise SystemExit(f"QSC devnet at {target} not ready: {last}")
 
 
 def _rpc_ok(url: str, method: str, params: list):
@@ -231,8 +298,10 @@ def main() -> int:
         qsc_proc = subprocess.Popen(
             run_cmd, stdout=qsc_log, stderr=subprocess.STDOUT)
         procs.append(("QSC devnet", qsc_proc))
+        bridge = _UnixGrpcBridge(workdir / "qsc-grpc.sock", rpc_host, rpc_port)
+        bridge.start()
         try:
-            _qsc_ready(rpc_host, rpc_port)
+            _qsc_ready(bridge.target)
         except SystemExit as exc:
             raise SystemExit(f"{exc}\n--- QSC devnet log ---\n"
                              f"{_log_tail(logs / 'qsc-devnet.log')}")
@@ -259,13 +328,13 @@ def main() -> int:
             "eth_chain_id": 11155111,
             "eth_rpc": eth_rpc,
             "eth_confirmations": 1,
-            "qsc_node": f"{rpc_host}:{rpc_port}",
+            "qsc_node": bridge.target,
             "qsc_block_interval": 1,
             "qsc_keccak512_height": 3200,
             "qsc_confirmations": 1,
             "qsc_confirm_margin_blocks": 0,
-            "t1_seconds": 26,
-            "t2_seconds": 13,
+            "t1_seconds": 60,
+            "t2_seconds": 20,
             "gas_topup_shor": "1000000000",
         })
         config_path = workdir / "networks.json"
