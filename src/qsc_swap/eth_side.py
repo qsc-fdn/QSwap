@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import tempfile
@@ -24,6 +25,7 @@ GET_SWAP = "getSwap(bytes32)"
 APPROVE = "approve(address,uint256)"
 ALLOWANCE = "allowance(address,address)"
 BALANCE_OF = "balanceOf(address)"
+DECIMALS = "decimals()"
 # Approvals are for the exact lock amount only, never unlimited: a bug or
 # compromise in the HTLC contract can then take at most one swap's tokens.
 # A nonzero allowance that is too small is reset to zero first (USDT refuses
@@ -41,6 +43,20 @@ NATIVE_TOKEN = "0x" + "0" * 40
 # claim()/refund() need estimateGas + DELIVERY_GAS_LIMIT (100k)
 # + DELIVERY_GAS_RESERVE (150k) so a payout is not deferred to a credit.
 SETTLEMENT_GAS_BUFFER = 250_000
+# Explicit gas for secret-revealing claims (H5): eth_estimateGas would
+# send the preimage to the RPC endpoint before broadcast, letting a
+# malicious/compromised RPC claim the counterleg first. The limit is
+# deliberately generous (claim + token transfer + delivery reserve);
+# unused gas is refunded by the EVM. Refunds carry no secret and
+# still estimate.
+CLAIM_GAS_LIMIT = 500_000
+GARDEN_CLAIM_GAS_LIMIT = 500_000
+
+log = logging.getLogger(__name__)
+
+
+def _norm_codehash(value) -> str:
+    return str(value or "").strip().lower().removeprefix("0x")
 
 
 class EthTxError(RuntimeError):
@@ -117,11 +133,19 @@ class EthSwap:
     # status "pending", never "open" (H1).
     confirmations: int | None = None
     block_number: int | None = None
+    # Garden (block-timelock) anchors (M8): the authoritative deadline
+    # is a block height, not the estimated unix timeout.
+    timelock_blocks: int | None = None
+    deadline_block: int | None = None
 
 
 class EthHTLC:
     def __init__(self, rpc_url: str, contract: str, chain_id: int,
-                 confirmations: int = 1, timeout: float = 20.0):
+                 confirmations: int = 1, timeout: float = 20.0,
+                 expected_chain_id: int | None = None,
+                 expected_codehash: str = "",
+                 token_codehashes: dict | None = None,
+                 require_codehash: bool = False):
         if not rpc_url:
             raise ValueError("eth_rpc is empty for this network profile")
         if not contract or int(contract, 16) == 0:
@@ -129,6 +153,20 @@ class EthHTLC:
         self.rpc_url = rpc_url
         self.contract = to_checksum_address(contract)
         self.chain_id = int(chain_id)
+        # H5 pins: the RPC must report this chain id, and the HTLC
+        # runtime code must hash to the configured codehash.
+        self.expected_chain_id = int(
+            expected_chain_id if expected_chain_id is not None
+            else chain_id)
+        self.expected_codehash = _norm_codehash(expected_codehash)
+        self.token_codehashes = {
+            str(k).lower(): _norm_codehash(v)
+            for k, v in (token_codehashes or {}).items() if v}
+        self.require_codehash = bool(require_codehash)
+        self._chain_verified = False
+        self._verified_code: set[str] = set()
+        self._verify_lock = threading.Lock()
+        self._decimals_cache: dict[str, int] = {}
         self.confirmations = int(confirmations)
         self.timeout = timeout
         self._rpc_id = 0
@@ -172,23 +210,206 @@ class EthHTLC:
     def get_transaction(self, txhash_hex: str):
         return self.rpc("eth_getTransactionByHash", [txhash_hex])
 
-    def check_settle_tx(self, tx_hash: str, expected_from: str,
-                        hashlock_hex: str, kind: str) -> None:
-        """Raise ValueError unless tx_hash is this swap's claim or refund."""
+    # ---- H5 chain / contract pinning -------------------------------
+    def _pinned_contracts(self):
+        """(address, expected_codehash, label, required) to verify."""
+        out = [(self.contract, self.expected_codehash, "HTLC contract",
+                self.require_codehash)]
+        out += [(addr, h, f"token {addr}", False)
+                for addr, h in self.token_codehashes.items()]
+        return out
+
+    def _verify_contract_code(self, address: str, expected: str,
+                              label: str, required: bool) -> None:
+        addr = to_checksum_address(address)
+        if addr.lower() in self._verified_code:
+            return
+        if required and not expected:
+            raise RuntimeError(
+                f"{label} codehash is not pinned in config "
+                "(eth_htlc_codehash / token htlc_codehash); refusing "
+                "to trust it on mainnet. Set the keccak256 of its "
+                "runtime code from a trusted source first.")
+        code = self.rpc("eth_getCode", [addr, "latest"])
+        raw = bytes.fromhex(str(code or "0x").removeprefix("0x"))
+        if not raw:
+            raise RuntimeError(
+                f"{label} {addr} has no contract code on this chain; "
+                "refusing to trust the RPC/config")
+        actual = keccak(raw).hex()
+        if expected and actual != _norm_codehash(expected):
+            raise RuntimeError(
+                f"{label} codehash mismatch for {addr}: config pins "
+                f"{_norm_codehash(expected)}, chain reports {actual}; "
+                "refusing to continue (wrong chain, upgraded or "
+                "substituted contract)")
+        if not expected:
+            log.warning(
+                "%s %s codehash is not pinned in config (actual %s); "
+                "pin it to detect contract substitution",
+                label, addr, actual)
+        self._verified_code.add(addr.lower())
+
+    def verify_chain(self) -> None:
+        """Verify eth_chainId and pinned contract code, fail closed.
+
+        Cached after the first success; a failure is retried on the
+        next call so a transient RPC error does not brick the adapter.
+        """
+        if self._chain_verified:
+            return
+        with self._verify_lock:
+            if self._chain_verified:
+                return
+            raw = self.rpc("eth_chainId", [])
+            actual = int(raw, 16) if isinstance(raw, str) else int(raw)
+            if actual != int(self.expected_chain_id):
+                raise RuntimeError(
+                    f"ETH RPC chain id mismatch: config expects "
+                    f"{self.expected_chain_id}, RPC reports {actual}; "
+                    "refusing to continue")
+            for address, expected, label, required in \
+                    self._pinned_contracts():
+                self._verify_contract_code(address, expected, label,
+                                           required)
+            self._chain_verified = True
+
+    def _ensure_verified(self) -> None:
+        self.verify_chain()
+
+    def token_decimals(self, token: str) -> int:
+        """On-chain ERC-20 decimals() (M6), cached per token."""
+        addr = to_checksum_address(token)
+        key = addr.lower()
+        if key in self._decimals_cache:
+            return self._decimals_cache[key]
+        self._ensure_verified()
+        pinned = self.token_codehashes.get(key, "")
+        if pinned:
+            self._verify_contract_code(addr, pinned, f"token {addr}",
+                                       False)
+        value = self._call_uint(addr, selector(DECIMALS))
+        if not 0 <= int(value) <= 255:
+            raise RuntimeError(f"token {addr} reported invalid decimals")
+        self._decimals_cache[key] = int(value)
+        return int(value)
+
+    def _settle_tx_info(self, tx_hash: str, expected_to: str,
+                        expected_from: str) -> dict:
+        """Mined, successful settle tx facts (M3), or raise ValueError.
+
+        Returns block_number/confirmations/block_timestamp. Depth is
+        reported, not enforced here: the engine decides whether the
+        marking is final or pending confirmation.
+        """
         tx = self.get_transaction(tx_hash)
         if not isinstance(tx, dict):
             raise ValueError("ETH transaction not found")
-        if str(tx.get("to") or "").lower() != self.contract.lower():
+        if str(tx.get("to") or "").lower() != str(expected_to).lower():
             raise ValueError("ETH transaction is not for the HTLC contract")
         if str(tx.get("from") or "").lower() != str(expected_from).lower():
             raise ValueError("ETH transaction sender does not match")
-        data = str(tx.get("input") or tx.get("data") or "").lower()
+        value = tx.get("value")
+        if value is not None:
+            value_int = int(value, 16) if isinstance(value, str) \
+                else int(value)
+            if value_int != 0:
+                raise ValueError("ETH settle transaction carries value")
+        tx_chain = tx.get("chainId")
+        if tx_chain is not None:
+            tx_chain_int = int(tx_chain, 16) \
+                if isinstance(tx_chain, str) else int(tx_chain)
+            if tx_chain_int != int(self.expected_chain_id):
+                raise ValueError("ETH transaction chain id does not match")
+        block = tx.get("blockNumber")
+        if block is None:
+            raise ValueError("ETH transaction is not mined yet")
+        block_number = int(block, 16) if isinstance(block, str) \
+            else int(block)
+        receipt = self.get_receipt(tx_hash)
+        if not isinstance(receipt, dict):
+            raise ValueError("ETH transaction receipt not found")
+        status = receipt.get("status")
+        if status is not None and int(status, 16) != 1:
+            raise ValueError("ETH transaction reverted")
+        receipt_block = receipt.get("blockNumber")
+        if receipt_block is not None:
+            rb = int(receipt_block, 16) \
+                if isinstance(receipt_block, str) else int(receipt_block)
+            if rb != block_number:
+                raise ValueError("ETH receipt block does not match the tx")
+        head = self.block_number()
+        timestamp = None
+        try:
+            blk = self.rpc("eth_getBlockByNumber",
+                           [hex(block_number), False])
+            if isinstance(blk, dict) and blk.get("timestamp") is not None:
+                ts = blk["timestamp"]
+                timestamp = int(ts, 16) if isinstance(ts, str) else int(ts)
+        except Exception:
+            timestamp = None
+        return {"tx": tx, "block_number": block_number,
+                "confirmations": max(0, head - block_number + 1),
+                "block_timestamp": timestamp}
+
+    def check_settle_tx(self, tx_hash: str, expected_from: str,
+                        hashlock_hex: str, kind: str) -> dict:
+        """Raise ValueError unless tx_hash is this swap's claim/refund.
+
+        Verifies contents (contract, sender, selector, hashlock, and
+        for a claim that the preimage really hashes to the hashlock),
+        that it is mined and successful, and returns its depth and
+        block timestamp for the engine's confirmation/timeout checks.
+        """
+        self._ensure_verified()
+        info = self._settle_tx_info(tx_hash, self.contract, expected_from)
+        data = str(info["tx"].get("input") or
+                   info["tx"].get("data") or "").lower()
         want_sel = "0x" + selector(CLAIM if kind == "claim" else REFUND).hex()
         if not data.startswith(want_sel):
             raise ValueError(f"ETH transaction is not a {kind}")
         want_hash = str(hashlock_hex).lower().removeprefix("0x")
         if data[10:74] != want_hash:
             raise ValueError("ETH transaction hashlock does not match")
+        if kind == "claim":
+            if len(data) != 2 + 4 * 2 + 64 * 2:
+                raise ValueError("ETH claim calldata has the wrong length")
+            preimage = bytes.fromhex(data[74:138])
+            if hashlib.sha256(preimage).hexdigest() != want_hash:
+                raise ValueError(
+                    "ETH claim preimage does not match the hashlock")
+            info["preimage"] = preimage.hex()
+        elif len(data) != 2 + 4 * 2 + 64:
+            raise ValueError("ETH refund calldata has the wrong length")
+        return info
+
+    def find_claim_secret(self, hashlock_hex: str,
+                          scan_blocks: int = 2000) -> str | None:
+        """Recover a revealed preimage from recent claim txs (M4)."""
+        want = str(hashlock_hex).lower().removeprefix("0x")
+        latest = self.block_number()
+        want_sel = "0x" + selector(CLAIM).hex()
+        numbers = (n for chunk in self._scan_block_numbers(
+            latest, int(scan_blocks)) for n in chunk)
+        for number in numbers:
+            block = self.rpc("eth_getBlockByNumber", [hex(number), True])
+            if not block:
+                continue
+            for tx in block.get("transactions", []):
+                if not isinstance(tx, dict):
+                    continue
+                if str(tx.get("to") or "").lower() != \
+                        self.contract.lower():
+                    continue
+                data = str(tx.get("input") or tx.get("data") or "").lower()
+                if not data.startswith(want_sel) or data[10:74] != want:
+                    continue
+                if len(data) != 138:
+                    continue
+                preimage = bytes.fromhex(data[74:138])
+                if hashlib.sha256(preimage).hexdigest() == want:
+                    return preimage.hex()
+        return None
 
     # ---- JSON-RPC ---------------------------------------------------
     def rpc(self, method: str, params: list):
@@ -225,11 +446,13 @@ class EthHTLC:
                               bytes.fromhex(raw.removeprefix("0x")))[0])
 
     def token_balance(self, token: str, owner: str) -> int:
+        self._ensure_verified()
         data = selector(BALANCE_OF) + abi_encode(["address"],
                                                  [to_checksum_address(owner)])
         return self._call_uint(token, data)
 
     def token_allowance(self, token: str, owner: str, spender: str) -> int:
+        self._ensure_verified()
         data = selector(ALLOWANCE) + abi_encode(
             ["address", "address"],
             [to_checksum_address(owner), to_checksum_address(spender)])
@@ -277,7 +500,7 @@ class EthHTLC:
 
     def settlement_fee_upper_bound(self) -> int:
         """Worst-case wei cost of one claim or refund tx."""
-        return self.fee_upper_bound(400_000)
+        return self.fee_upper_bound(CLAIM_GAS_LIMIT)
 
     # ---- contract reads --------------------------------------------
     def _get_swap_at(self, hashlock_hex: str, block_tag) -> EthSwap:
@@ -314,7 +537,10 @@ class EthHTLC:
             miss = self._lock_scan_miss.get(key)
             if miss is not None and head - miss < 32:
                 return None
-            tx_hash = self.find_lock_tx(hashlock_hex)
+            # Depth polling only needs a recent window (an older open
+            # lock is proven by the confirmed-height read); the wide
+            # recovery scan is for explicit find_lock_tx callers.
+            tx_hash = self.find_lock_tx(hashlock_hex, scan_blocks=2000)
             if not tx_hash:
                 self._lock_scan_miss[key] = head
                 return None
@@ -354,8 +580,9 @@ class EthHTLC:
         Terminal claimed/refunded states are reported as-is (the secret is
         already revealed; settlement must not wait), with depth reported
         when known. With confirmations <= 1 (devnet) no extra RPCs are
-        made.
+        made beyond the one-time H5 chain/codehash verification.
         """
+        self._ensure_verified()
         swap = self._get_swap_at(hashlock_hex, "latest")
         need = max(1, int(self.confirmations))
         if swap.status != "open" or need <= 1:
@@ -395,12 +622,18 @@ class EthHTLC:
     # ---- writes -----------------------------------------------------
     def _send(self, key, data: bytes, value: int = 0,
               gas_buffer: int = 0, to: str | None = None,
-              purpose: str = "tx") -> str:
+              purpose: str = "tx", gas_limit: int | None = None) -> str:
+        self._ensure_verified()
         target = to_checksum_address(to) if to else self.contract
-        tx_for_estimate = {"from": key.address, "to": target,
-                           "data": "0x" + data.hex(), "value": hex(value)}
-        estimate = int(self.rpc("eth_estimateGas", [tx_for_estimate]), 16)
-        gas_limit = estimate + gas_buffer
+        if gas_limit is None:
+            tx_for_estimate = {"from": key.address, "to": target,
+                               "data": "0x" + data.hex(),
+                               "value": hex(value)}
+            estimate = int(
+                self.rpc("eth_estimateGas", [tx_for_estimate]), 16)
+            gas_limit = estimate + gas_buffer
+        # else: explicit gas, no estimateGas. Claim paths use this so
+        # the preimage is never sent to the RPC before broadcast (H5).
         gas_price = int(self.rpc("eth_gasPrice", []), 16)
         priority = min(max(gas_price // 2, 1), 2 * 10 ** 9)
         max_fee = gas_price * 2 + priority
@@ -469,35 +702,103 @@ class EthHTLC:
                              raw_hex=raw_hex) from exc
         return str(sent) if sent else None
 
+    # Default recovery scan window (M8): ~1.4 days of Ethereum blocks.
+    # Callers that poll pass a smaller scan_blocks explicitly.
+    FIND_LOCK_SCAN_BLOCKS = 10_000
+    SCAN_CHUNK_BLOCKS = 500
+
+    def _scan_block_numbers(self, latest: int, scan_blocks: int,
+                            chunk_blocks: int | None = None):
+        """Block numbers newest-first, grouped in bounded chunks.
+
+        Chunking keeps one recovery scan from issuing an unbounded
+        burst of RPCs without checkpoints and lets callers page with
+        find_lock_tx_page instead of rescanning from the head.
+        """
+        chunk = max(1, int(chunk_blocks or self.SCAN_CHUNK_BLOCKS))
+        start = max(0, int(latest) - max(1, int(scan_blocks)) + 1)
+        high = int(latest)
+        while high >= start:
+            low = max(start, high - chunk + 1)
+            yield range(high, low - 1, -1)
+            high = low - 1
+
+    def find_lock_tx_page(self, hashlock_hex: str,
+                          scan_blocks: int | None = None,
+                          chunk_blocks: int | None = None,
+                          before_block: int | None = None):
+        """One page of the lock-tx scan: (tx_hash | None, next_cursor).
+
+        ``next_cursor`` is the block to pass as ``before_block`` for
+        the next (older) page, or None when the window is exhausted.
+        An RPC error raises, so a read error is never "not found".
+        """
+        want = str(hashlock_hex).lower().removeprefix("0x")
+        latest = self.block_number() if before_block is None \
+            else int(before_block)
+        window = int(scan_blocks or self.FIND_LOCK_SCAN_BLOCKS)
+        selectors = ("0x" + selector(LOCK_NATIVE).hex(),
+                     "0x" + selector(LOCK_TOKEN).hex())
+        for numbers in self._scan_block_numbers(
+                latest, window, chunk_blocks):
+            for number in numbers:
+                block = self.rpc("eth_getBlockByNumber",
+                                 [hex(number), True])
+                if not block:
+                    continue
+                for tx in block.get("transactions", []):
+                    if not isinstance(tx, dict):
+                        continue
+                    if str(tx.get("to") or "").lower() != \
+                            self.contract.lower():
+                        continue
+                    data = str(tx.get("input")
+                               or tx.get("data") or "").lower()
+                    if not data.startswith(selectors):
+                        continue
+                    # The bytes32 hashlock is the first argument.
+                    if data[10:74] == want:
+                        return str(tx.get("hash")), None
+            # One chunk per page.
+            low = numbers.stop + 1
+            return None, (low - 1 if low > 0 else None)
+        return None, None
+
     def find_lock_tx(self, hashlock_hex: str,
-                     scan_blocks: int = 2000) -> str | None:
+                     scan_blocks: int | None = None,
+                     chunk_blocks: int | None = None) -> str | None:
         """Find the lock transaction for a hashlock in recent blocks.
 
         The base HTLC contract has no order registry, so scan block
-        transactions from the latest block back. An RPC error raises, so the
-        caller does not mistake a read error for "not found".
+        transactions from the latest block back, in chunks, over a
+        wider default window than the old 2000 blocks (M8).
         """
-        want = str(hashlock_hex).lower().removeprefix("0x")
-        latest = self.block_number()
-        start = max(0, latest - max(1, int(scan_blocks)) + 1)
-        selectors = ("0x" + selector(LOCK_NATIVE).hex(),
-                     "0x" + selector(LOCK_TOKEN).hex())
-        for number in range(latest, start - 1, -1):
-            block = self.rpc("eth_getBlockByNumber", [hex(number), True])
-            if not block:
-                continue
-            for tx in block.get("transactions", []):
-                if not isinstance(tx, dict):
-                    continue
-                if str(tx.get("to") or "").lower() != \
-                        self.contract.lower():
-                    continue
-                data = str(tx.get("input") or tx.get("data") or "").lower()
-                if not data.startswith(selectors):
-                    continue
-                # The bytes32 hashlock is the first argument.
-                if data[10:74] == want:
-                    return str(tx.get("hash"))
+        remaining = int(scan_blocks or self.FIND_LOCK_SCAN_BLOCKS)
+        key = str(hashlock_hex).lower().removeprefix("0x")
+        if remaining >= 2000:
+            # A wide fruitless scan is not repeated every poll: the
+            # miss is cached for 32 blocks (recovery may lag that
+            # long, but a 10k-block scan per poll is self-DoS).
+            head = self.block_number()
+            miss = self._lock_scan_miss.get(key)
+            if miss is not None and head - miss < 32:
+                return None
+        else:
+            head = None
+        cursor = None
+        while remaining > 0:
+            page = min(remaining,
+                       int(chunk_blocks or self.SCAN_CHUNK_BLOCKS))
+            tx, cursor = self.find_lock_tx_page(
+                hashlock_hex, scan_blocks=page,
+                chunk_blocks=chunk_blocks, before_block=cursor)
+            if tx:
+                return tx
+            remaining -= page
+            if cursor is None:
+                break
+        if head is not None:
+            self._lock_scan_miss[key] = head
         return None
 
     def lock_native(self, key, hashlock_hex: str, recipient: str,
@@ -557,8 +858,8 @@ class EthHTLC:
     def claim(self, key, hashlock_hex: str, preimage_hex: str) -> str:
         data = bytes.fromhex(
             claim_data(hashlock_hex, preimage_hex).removeprefix("0x"))
-        tx = self._send(key, data, gas_buffer=SETTLEMENT_GAS_BUFFER,
-                        purpose="claim")
+        tx = self._send(key, data, purpose="claim",
+                        gas_limit=CLAIM_GAS_LIMIT)
         return self._confirm(tx, "claim")
 
     def refund(self, key, hashlock_hex: str) -> str:
@@ -570,10 +871,17 @@ class EthHTLC:
     # ---- unsigned transactions for a browser wallet ----------------
     def _request(self, data_hex: str, value: int = 0,
                  from_addr: str | None = None,
-                 gas_buffer: int = 0) -> dict:
+                 gas_buffer: int = 0,
+                 gas_limit: int | None = None) -> dict:
+        self._ensure_verified()
         req = {"to": self.contract, "data": data_hex,
                "value": str(int(value)), "chain_id": self.chain_id}
-        if from_addr:
+        if gas_limit is not None:
+            # Explicit gas: no estimateGas with the secret (H5). The
+            # browser wallet is handed gas_limit and must not need to
+            # estimate the claim itself.
+            req["gas_limit"] = str(int(gas_limit))
+        elif from_addr:
             try:
                 estimate = int(self.rpc("eth_estimateGas", [{
                     "from": to_checksum_address(from_addr),
@@ -617,7 +925,7 @@ class EthHTLC:
                       from_addr: str | None = None) -> dict:
         return self._request(
             claim_data(hashlock_hex, preimage_hex), from_addr=from_addr,
-            gas_buffer=SETTLEMENT_GAS_BUFFER)
+            gas_limit=CLAIM_GAS_LIMIT)
 
     def refund_request(self, hashlock_hex: str,
                        from_addr: str | None = None) -> dict:
@@ -803,7 +1111,13 @@ class GardenHTLC(EthHTLC):
 
     def __init__(self, rpc_url: str, chain_id: int, token_htlcs: dict,
                  confirmations: int = 1, registry_path=None,
-                 timeout: float = 20.0):
+                 timeout: float = 20.0,
+                 expected_chain_id: int | None = None,
+                 htlc_codehashes: dict | None = None,
+                 token_codehashes: dict | None = None,
+                 require_codehash: bool = False,
+                 sign_ttl_seconds: int = 900,
+                 max_timelock_blocks: int = 0):
         if not rpc_url:
             raise ValueError("eth_rpc is empty for this network profile")
         if not token_htlcs:
@@ -811,6 +1125,21 @@ class GardenHTLC(EthHTLC):
         self.rpc_url = rpc_url
         self.contract = ""
         self.chain_id = int(chain_id)
+        self.expected_chain_id = int(
+            expected_chain_id if expected_chain_id is not None
+            else chain_id)
+        self.expected_codehash = ""
+        self.htlc_codehashes = {
+            str(k).lower(): _norm_codehash(v)
+            for k, v in (htlc_codehashes or {}).items() if v}
+        self.token_codehashes = {
+            str(k).lower(): _norm_codehash(v)
+            for k, v in (token_codehashes or {}).items() if v}
+        self.require_codehash = bool(require_codehash)
+        self._chain_verified = False
+        self._verified_code: set[str] = set()
+        self._verify_lock = threading.Lock()
+        self._decimals_cache: dict[str, int] = {}
         self.confirmations = int(confirmations)
         self.timeout = timeout
         self._rpc_id = 0
@@ -826,6 +1155,11 @@ class GardenHTLC(EthHTLC):
         self.token_htlcs = {
             str(token).lower(): to_checksum_address(htlc)
             for token, htlc in token_htlcs.items() if htlc}
+        # M8: a prepared lock request expires for signing after this
+        # long, and no lock may carry a timelock over the cap (M7).
+        self.sign_ttl_seconds = max(60, int(sign_ttl_seconds or 900))
+        self.max_timelock_blocks = int(max_timelock_blocks or 0) or \
+            (86_400 // self.BLOCK_SECONDS)
         self.registry_path = Path(registry_path) if registry_path else None
         self._registry_lock = _registry_lock_for(self.registry_path)
         self.orders = {}
@@ -895,6 +1229,16 @@ class GardenHTLC(EthHTLC):
             raise ValueError(f"no HTLC contract for token {token}")
         return htlc
 
+    def _pinned_contracts(self):
+        out = []
+        for htlc in sorted(set(self.token_htlcs.values())):
+            out.append((htlc,
+                        self.htlc_codehashes.get(htlc.lower(), ""),
+                        f"Garden HTLC {htlc}", self.require_codehash))
+        out += [(addr, h, f"token {addr}", False)
+                for addr, h in self.token_codehashes.items()]
+        return out
+
     def _lock_spender(self, token: str | None) -> str:
         return self._htlc_for(token)
 
@@ -902,30 +1246,128 @@ class GardenHTLC(EthHTLC):
         block = self.rpc("eth_getBlockByNumber", ["latest", False])
         return int(block["number"], 16), int(block["timestamp"], 16)
 
+    def _timelock_anchor(self, timeout_unix: int):
+        """(blocks, anchor_block, anchor_ts) for a unix deadline.
+
+        Anchored to the latest block at signing time (M8): callers
+        compute this as late as possible (lock_token: after approvals,
+        immediately before broadcast; lock_request: at prepare time
+        with a sign-by expiry), so a delayed signature cannot silently
+        extend the deadline far past the agreed timeout. A past or
+        excessive deadline is rejected, never clamped to 1 block.
+        """
+        num, ts = self._latest_block()
+        seconds = int(timeout_unix) - int(ts)
+        if seconds <= 0:
+            raise ValueError(
+                "ETH lock timeout is already in the past at the "
+                "latest block; re-prepare the swap")
+        blocks = max(1, int(math.ceil(seconds / self.BLOCK_SECONDS)))
+        if blocks > self.max_timelock_blocks:
+            raise ValueError(
+                f"Garden timelock {blocks} blocks exceeds the cap "
+                f"{self.max_timelock_blocks} blocks; refusing an "
+                "excessive timelock")
+        return blocks, int(num), int(ts)
+
     def _timelock_blocks(self, timeout_unix: int) -> int:
-        _num, ts = self._latest_block()
-        seconds = max(1, int(timeout_unix) - ts)
-        return max(1, int(math.ceil(seconds / self.BLOCK_SECONDS)))
+        return self._timelock_anchor(timeout_unix)[0]
 
     def _register(self, hashlock_hex: str, token: str, htlc: str,
                   initiator: str, redeemer: str, amount_units: int,
-                  timelock_blocks: int) -> str:
+                  timelock_blocks: int, anchor_block: int = 0,
+                  anchor_ts: int = 0, target_timeout_unix: int = 0,
+                  sign_by_unix: int = 0) -> str:
+        if int(timelock_blocks) <= 0 or \
+                int(timelock_blocks) > self.max_timelock_blocks:
+            raise ValueError(
+                f"Garden timelock {timelock_blocks} blocks is outside "
+                f"1..{self.max_timelock_blocks}; refusing to register")
         order_id = garden_order_id(
             self.chain_id, hashlock_hex, initiator, redeemer,
             timelock_blocks, amount_units, htlc)
         with self._registry_lock:
-            self.orders[self._key(hashlock_hex)] = {
+            previous = self.orders.get(self._key(hashlock_hex)) or {}
+            entry = {
                 "order_id": order_id, "htlc": htlc,
                 "token": to_checksum_address(token),
                 "initiator": to_checksum_address(initiator),
                 "redeemer": to_checksum_address(redeemer),
                 "amount": int(amount_units),
                 "timelock_blocks": int(timelock_blocks),
+                # M8 reconstructible timeout anchors.
+                "prepared_block": int(anchor_block or 0),
+                "prepared_timestamp": int(anchor_ts or 0),
+                "target_timeout_unix": int(target_timeout_unix or 0),
+                "sign_by_unix": int(sign_by_unix or 0),
+                "initiated_block": int(
+                    previous.get("initiated_block") or 0)
+                if previous.get("order_id") == order_id else 0,
+                "deadline_block": int(
+                    previous.get("deadline_block") or 0)
+                if previous.get("order_id") == order_id else 0,
+                "timeout_unix": int(previous.get("timeout_unix") or 0)
+                if previous.get("order_id") == order_id else 0,
             }
+            self.orders[self._key(hashlock_hex)] = entry
             # Persist before any lock tx is sent: if this raises, no lock
             # is created without its registry entry.
             self._save_registry()
         return order_id
+
+    def export_entry(self, hashlock_hex: str) -> dict | None:
+        """Registry entry for storage in the SwapRecord (M8/H2)."""
+        return self._entry(hashlock_hex)
+
+    # Engine-facing alias.
+    def order_terms(self, hashlock_hex: str) -> dict | None:
+        return self.export_entry(hashlock_hex)
+
+    def import_entry(self, hashlock_hex: str, entry: dict) -> dict:
+        """Rebuild a registry entry from SwapRecord terms (M8/H2).
+
+        The order id is recomputed from the terms and must match, so
+        a corrupt/tampered record cannot point settlement at another
+        order. Persisted before returning.
+        """
+        missing = [k for k in _GARDEN_ENTRY_KEYS if k not in entry]
+        if missing:
+            raise ValueError(
+                f"Garden order terms are missing {missing}; cannot "
+                "reconstruct the registry entry")
+        order_id = garden_order_id(
+            self.chain_id, hashlock_hex, entry["initiator"],
+            entry["redeemer"], int(entry["timelock_blocks"]),
+            int(entry["amount"]), entry["htlc"])
+        if order_id.lower() != str(entry["order_id"]).lower() \
+                .removeprefix("0x"):
+            raise ValueError(
+                "Garden order terms do not recompute to the stored "
+                "order id; refusing to reconstruct the registry")
+        if int(entry["timelock_blocks"]) > self.max_timelock_blocks:
+            raise ValueError("Garden timelock exceeds the cap")
+        clean = {
+            "order_id": order_id,
+            "htlc": to_checksum_address(entry["htlc"]),
+            "token": to_checksum_address(entry["token"]),
+            "initiator": to_checksum_address(entry["initiator"]),
+            "redeemer": to_checksum_address(entry["redeemer"]),
+            "amount": int(entry["amount"]),
+            "timelock_blocks": int(entry["timelock_blocks"]),
+            "prepared_block": int(entry.get("prepared_block") or 0),
+            "prepared_timestamp": int(
+                entry.get("prepared_timestamp") or 0),
+            "target_timeout_unix": int(
+                entry.get("target_timeout_unix") or 0),
+            "sign_by_unix": int(entry.get("sign_by_unix") or 0),
+            "initiated_block": int(entry.get("initiated_block") or 0),
+            "deadline_block": int(entry.get("deadline_block") or 0),
+            "timeout_unix": int(entry.get("timeout_unix") or 0),
+        }
+        with self._registry_lock:
+            self.orders[self._key(hashlock_hex)] = clean
+            self._save_registry()
+        return dict(clean)
 
     def _entry(self, hashlock_hex: str) -> dict | None:
         with self._registry_lock:
@@ -982,14 +1424,54 @@ class GardenHTLC(EthHTLC):
         entry = self._entry(hashlock_hex)
         if not entry:
             return none
+        self._ensure_verified()
         initiator, redeemer, initiated_at, timelock, amount, fulfilled_at = \
             self._read_order(entry)
         if int(initiated_at) == 0:
             return none
         latest_num, latest_ts = self._latest_block()
         deadline_block = int(initiated_at) + int(timelock)
-        timeout_unix = (int(latest_ts) +
-                        max(0, deadline_block - latest_num) * self.BLOCK_SECONDS)
+        # Anchor the unix estimate to the initiated block (M8), not
+        # to "now + remaining blocks": the estimate is then stable
+        # across polls and is a lower bound on the real deadline
+        # (missed slots only push the deadline block later), which
+        # is the safe direction for secret-revealing claims. The
+        # authoritative deadline is deadline_block itself.
+        timeout_unix = int(entry.get("timeout_unix") or 0)
+        if not timeout_unix:
+            try:
+                blk = self.rpc("eth_getBlockByNumber",
+                               [hex(int(initiated_at)), False])
+                initiated_ts = int(blk["timestamp"], 16)
+                timeout_unix = initiated_ts + \
+                    int(timelock) * self.BLOCK_SECONDS
+            except Exception:
+                timeout_unix = (int(latest_ts) + max(
+                    0, deadline_block - latest_num)
+                    * self.BLOCK_SECONDS)
+        # Persist the reconstructible anchors (best effort: a read
+        # must not fail because the registry write did).
+        if (int(entry.get("initiated_block") or 0) != int(initiated_at)
+                or int(entry.get("deadline_block") or 0)
+                != deadline_block
+                or int(entry.get("timelock_blocks") or 0)
+                != int(timelock)
+                or int(entry.get("timeout_unix") or 0) != timeout_unix):
+            with self._registry_lock:
+                current = self.orders.get(self._key(hashlock_hex))
+                if current is not None and \
+                        current.get("order_id") == entry["order_id"]:
+                    current.update({
+                        "initiated_block": int(initiated_at),
+                        "deadline_block": deadline_block,
+                        "timelock_blocks": int(timelock),
+                        "timeout_unix": int(timeout_unix)})
+                    try:
+                        self._save_registry()
+                    except Exception:
+                        log.warning(
+                            "could not persist Garden timeout anchors "
+                            "for %s", str(hashlock_hex)[:12])
         preimage = "0x" + "00" * 32
         if int(fulfilled_at) > 0:
             # Fail closed: an RPC error raises. An empty log result is not
@@ -1024,7 +1506,9 @@ class GardenHTLC(EthHTLC):
             initiator=initiator, recipient=redeemer, token=entry["token"],
             amount=int(amount), timeout=int(timeout_unix), status=status,
             preimage=preimage, confirmations=depth,
-            block_number=block_number)
+            block_number=block_number,
+            timelock_blocks=int(timelock),
+            deadline_block=deadline_block)
 
     # ---- writes -----------------------------------------------------
     def lock_native(self, key, hashlock_hex: str, recipient: str,
@@ -1038,15 +1522,24 @@ class GardenHTLC(EthHTLC):
         # Per-token lock across allowance/approve/lock-broadcast (exact
         # approvals must not race); receipt wait outside it (H4).
         with self._token_lock(key.address, token, htlc):
-            blocks = self._timelock_blocks(timeout_unix)
-            # Read the allowance before registering, so a failed read
-            # leaves no registry entry for a lock that never happened.
+            # Validate the deadline up front, but anchor the block
+            # timelock only after approvals (M8): approval txs can
+            # take minutes, and a timelock computed before them would
+            # extend the deadline past the agreed timeout by that
+            # long. The registry entry is written with the final
+            # anchored terms, still before the lock tx is sent.
+            self._timelock_anchor(timeout_unix)
             amounts = self._approval_amounts(token, key.address, htlc,
                                              amount_units)
-            self._register(hashlock_hex, token, htlc, key.address, recipient,
-                           int(amount_units), blocks)
             for amount in amounts:
                 self.approve(key, token, htlc, amount)
+            blocks, anchor_block, anchor_ts = self._timelock_anchor(
+                timeout_unix)
+            self._register(hashlock_hex, token, htlc, key.address,
+                           recipient, int(amount_units), blocks,
+                           anchor_block=anchor_block,
+                           anchor_ts=anchor_ts,
+                           target_timeout_unix=int(timeout_unix))
             data = bytes.fromhex(garden_initiate_data(
                 hashlock_hex, recipient, blocks,
                 int(amount_units)).removeprefix("0x"))
@@ -1061,34 +1554,119 @@ class GardenHTLC(EthHTLC):
         return entry
 
     def find_lock_tx(self, hashlock_hex: str,
-                     scan_blocks: int | None = None) -> str | None:
-        """Return the tx hash that initiated the registered order.
+                     scan_blocks: int | None = None,
+                     chunk_blocks: int | None = None) -> str | None:
+        """Return the tx hash that initiated the order.
 
-        The order stores the block of the initiate transaction. Look in that
-        block for the call from the initiator to the HTLC contract.
+        With a registry entry, look in the order's initiated block.
+        Without one (registry lost / counterparty lock, H2/M8), scan
+        recent blocks in chunks for an initiate call carrying this
+        secret hash to a known Garden HTLC, verify it against the
+        on-chain order, reconstruct + persist the registry entry,
+        and return the tx. The default window is wider than the old
+        2000 blocks; polling callers pass a smaller scan_blocks.
         """
         entry = self._entry(hashlock_hex)
-        if not entry:
-            return None
-        _i, _r, initiated_at, _t, _a, _f = self._read_order(entry)
-        block_num = int(initiated_at)
-        if block_num <= 0:
-            return None
-        block = self.rpc("eth_getBlockByNumber", [hex(block_num), True])
-        if not block:
-            return None
-        want = "0x" + selector(GARDEN_INITIATE).hex()
-        for tx in block.get("transactions", []):
-            if not isinstance(tx, dict):
-                continue
-            if str(tx.get("to") or "").lower() != str(entry["htlc"]).lower():
-                continue
-            if str(tx.get("from") or "").lower() != \
-                    str(entry["initiator"]).lower():
-                continue
-            data = str(tx.get("input") or tx.get("data") or "").lower()
-            if data.startswith(want):
-                return str(tx.get("hash"))
+        if entry:
+            _i, _r, initiated_at, _t, _a, _f = self._read_order(entry)
+            block_num = int(initiated_at)
+            if block_num > 0:
+                block = self.rpc("eth_getBlockByNumber",
+                                 [hex(block_num), True])
+                if not block:
+                    return None
+                want = "0x" + selector(GARDEN_INITIATE).hex()
+                for tx in block.get("transactions", []):
+                    if not isinstance(tx, dict):
+                        continue
+                    if str(tx.get("to") or "").lower() != \
+                            str(entry["htlc"]).lower():
+                        continue
+                    if str(tx.get("from") or "").lower() != \
+                            str(entry["initiator"]).lower():
+                        continue
+                    data = str(tx.get("input")
+                               or tx.get("data") or "").lower()
+                    if data.startswith(want):
+                        return str(tx.get("hash"))
+                return None
+        return self._scan_initiate_tx(
+            hashlock_hex,
+            int(scan_blocks or self.FIND_LOCK_SCAN_BLOCKS),
+            chunk_blocks)
+
+    def _scan_initiate_tx(self, hashlock_hex: str, scan_blocks: int,
+                          chunk_blocks: int | None = None) -> str | None:
+        want_hash = str(hashlock_hex).lower().removeprefix("0x")
+        htlc_to_token = {htlc.lower(): token
+                         for token, htlc in self.token_htlcs.items()}
+        want_sel = "0x" + selector(GARDEN_INITIATE).hex()
+        latest = self.block_number()
+        if int(scan_blocks) >= 2000:
+            miss = self._lock_scan_miss.get(want_hash)
+            if miss is not None and latest - miss < 32:
+                return None
+        for numbers in self._scan_block_numbers(
+                latest, scan_blocks, chunk_blocks):
+            for number in numbers:
+                block = self.rpc("eth_getBlockByNumber",
+                                 [hex(number), True])
+                if not block:
+                    continue
+                for tx in block.get("transactions", []):
+                    if not isinstance(tx, dict):
+                        continue
+                    htlc = str(tx.get("to") or "").lower()
+                    if htlc not in htlc_to_token:
+                        continue
+                    data = str(tx.get("input")
+                               or tx.get("data") or "").lower()
+                    if not data.startswith(want_sel):
+                        continue
+                    try:
+                        redeemer, blocks, amount, secret_hash = \
+                            abi_decode(
+                                ["address", "uint256", "uint256",
+                                 "bytes32"],
+                                bytes.fromhex(data[10:]))
+                    except Exception:
+                        continue
+                    if bytes(secret_hash).hex() != want_hash:
+                        continue
+                    initiator = str(tx.get("from") or "")
+                    if not initiator:
+                        continue
+                    # Verify against the on-chain order before
+                    # trusting/reconstructing anything from calldata.
+                    order_id = garden_order_id(
+                        self.chain_id, hashlock_hex, initiator,
+                        redeemer, int(blocks), int(amount),
+                        to_checksum_address(htlc))
+                    candidate = {
+                        "order_id": order_id,
+                        "htlc": to_checksum_address(htlc),
+                        "token": to_checksum_address(
+                            htlc_to_token[htlc]),
+                        "initiator": to_checksum_address(initiator),
+                        "redeemer": to_checksum_address(redeemer),
+                        "amount": int(amount),
+                        "timelock_blocks": int(blocks),
+                        "initiated_block": int(number),
+                        "deadline_block": int(number) + int(blocks),
+                    }
+                    try:
+                        _i, _r, initiated_at, timelock, amt, _f = \
+                            self._read_order(candidate)
+                    except Exception:
+                        continue
+                    if int(initiated_at) != int(number) or \
+                            int(timelock) != int(blocks) or \
+                            int(amt) != int(amount):
+                        continue
+                    self.import_entry(hashlock_hex, candidate)
+                    return str(tx.get("hash"))
+        if int(scan_blocks) >= 2000:
+            self._lock_scan_miss[want_hash] = latest
         return None
 
     def _require_open_order(self, entry: dict) -> tuple:
@@ -1102,25 +1680,68 @@ class GardenHTLC(EthHTLC):
         return order
 
     def check_settle_tx(self, tx_hash: str, expected_from: str,
-                        hashlock_hex: str, kind: str) -> None:
+                        hashlock_hex: str, kind: str) -> dict:
         entry = self._entry(hashlock_hex)
         if not entry:
             raise ValueError("unknown Ethereum swap")
-        tx = self.get_transaction(tx_hash)
-        if not isinstance(tx, dict):
-            raise ValueError("ETH transaction not found")
-        if str(tx.get("to") or "").lower() != str(entry["htlc"]).lower():
-            raise ValueError("ETH transaction is not for the HTLC contract")
-        if str(tx.get("from") or "").lower() != str(expected_from).lower():
-            raise ValueError("ETH transaction sender does not match")
+        self._ensure_verified()
+        info = self._settle_tx_info(tx_hash, entry["htlc"], expected_from)
         want_sel = "0x" + selector(
             GARDEN_REDEEM if kind == "claim" else GARDEN_REFUND).hex()
-        data = str(tx.get("input") or tx.get("data") or "").lower()
+        data = str(info["tx"].get("input") or
+                   info["tx"].get("data") or "").lower()
         if not data.startswith(want_sel):
             raise ValueError(f"ETH transaction is not a {kind}")
         want_id = str(entry["order_id"]).lower().removeprefix("0x")
         if data[10:74] != want_id:
             raise ValueError("ETH transaction order id does not match")
+        if kind == "claim":
+            try:
+                preimage = abi_decode(
+                    ["bytes32", "bytes"],
+                    bytes.fromhex(data[10:]))[1]
+            except Exception:
+                raise ValueError("ETH claim calldata could not be decoded")
+            want_hash = str(hashlock_hex).lower().removeprefix("0x")
+            if hashlib.sha256(bytes(preimage)).hexdigest() != want_hash:
+                raise ValueError(
+                    "ETH claim preimage does not match the hashlock")
+            info["preimage"] = bytes(preimage).hex()
+        elif len(data) != 2 + 4 * 2 + 64:
+            raise ValueError("ETH refund calldata has the wrong length")
+        return info
+
+    def find_claim_secret(self, hashlock_hex: str,
+                          scan_blocks: int | None = None) -> str | None:
+        """Recover a revealed preimage from the Redeemed log (M4)."""
+        entry = self._entry(hashlock_hex)
+        if not entry:
+            return None
+        _i, _r, initiated_at, _t, _a, fulfilled_at = \
+            self._read_order(entry)
+        if int(fulfilled_at) > 0:
+            secret = self._redeemed_secret(entry, int(fulfilled_at))
+            if secret is not None:
+                return secret.hex()
+        logs = self.rpc("eth_getLogs", [{
+            "address": entry["htlc"],
+            "fromBlock": hex(int(initiated_at or 0)),
+            "toBlock": "latest",
+            "topics": [GARDEN_REDEEMED_TOPIC,
+                       "0x" + entry["order_id"]],
+        }])
+        for log_entry in logs or []:
+            try:
+                secret = abi_decode(
+                    ["bytes"], bytes.fromhex(
+                        str(log_entry.get("data", "0x"))
+                        .removeprefix("0x")))[0]
+            except Exception:
+                continue
+            if hashlib.sha256(bytes(secret)).hexdigest() == \
+                    str(hashlock_hex).lower().removeprefix("0x"):
+                return bytes(secret).hex()
+        return None
 
     def claim(self, key, hashlock_hex: str, preimage_hex: str) -> str:
         entry = self._require_entry(hashlock_hex)
@@ -1130,8 +1751,8 @@ class GardenHTLC(EthHTLC):
             raise RuntimeError("ETH swap already timed out")
         data = bytes.fromhex(garden_redeem_data(
             entry["order_id"], preimage_hex).removeprefix("0x"))
-        tx = self._send(key, data, gas_buffer=SETTLEMENT_GAS_BUFFER,
-                        to=entry["htlc"], purpose="claim")
+        tx = self._send(key, data, to=entry["htlc"], purpose="claim",
+                        gas_limit=GARDEN_CLAIM_GAS_LIMIT)
         return self._confirm(tx, "claim")
 
     def refund(self, key, hashlock_hex: str) -> str:
@@ -1149,10 +1770,14 @@ class GardenHTLC(EthHTLC):
     # ---- unsigned transactions for a browser wallet ----------------
     def _request_to(self, to_addr: str, data_hex: str,
                     from_addr: str | None = None,
-                    gas_buffer: int = 0) -> dict:
+                    gas_buffer: int = 0,
+                    gas_limit: int | None = None) -> dict:
+        self._ensure_verified()
         req = {"to": to_checksum_address(to_addr), "data": data_hex,
                "value": "0", "chain_id": self.chain_id}
-        if from_addr:
+        if gas_limit is not None:
+            req["gas_limit"] = str(int(gas_limit))
+        elif from_addr:
             try:
                 estimate = int(self.rpc("eth_estimateGas", [{
                     "from": to_checksum_address(from_addr),
@@ -1172,13 +1797,22 @@ class GardenHTLC(EthHTLC):
             raise ValueError("owner is required for a Garden lock request")
         token_addr = to_checksum_address(token)
         htlc = self._htlc_for(token_addr)
-        blocks = self._timelock_blocks(timeout_unix)
+        blocks, anchor_block, anchor_ts = self._timelock_anchor(
+            timeout_unix)
         # Read the allowance before registering, so a failed read
         # leaves no registry entry for a lock that never happened.
         amounts = self._approval_amounts(token_addr, owner, htlc,
                                          amount_units)
+        # M8: the browser signs later, so the request carries a
+        # sign-by expiry. Signing after it must re-prepare (fresh
+        # anchor) instead of extending the deadline by the delay.
+        sign_by = min(int(timeout_unix) - self.BLOCK_SECONDS,
+                      anchor_ts + self.sign_ttl_seconds)
         self._register(hashlock_hex, token_addr, htlc, owner, recipient,
-                       int(amount_units), blocks)
+                       int(amount_units), blocks,
+                       anchor_block=anchor_block, anchor_ts=anchor_ts,
+                       target_timeout_unix=int(timeout_unix),
+                       sign_by_unix=sign_by)
         req = self._request_to(
             htlc, garden_initiate_data(hashlock_hex, recipient, blocks,
                                        int(amount_units)),
@@ -1189,7 +1823,42 @@ class GardenHTLC(EthHTLC):
             "data": approve_data(htlc, amount),
             "value": "0", "chain_id": self.chain_id}
             for amount in amounts]
+        # H8: order fields so the browser can recompute the Garden
+        # order id and check initiator/redeemer/amount/timelock
+        # against the agreed swap before signing.
+        req["garden"] = self._garden_terms(
+            hashlock_hex, owner, recipient, int(amount_units), blocks,
+            htlc, token_addr)
+        req["garden"].update({
+            "prepared_block": anchor_block,
+            "prepared_timestamp": anchor_ts,
+            "target_timeout_unix": int(timeout_unix),
+            "sign_by_unix": sign_by,
+            "sign_by_block": anchor_block + max(
+                1, (sign_by - anchor_ts) // self.BLOCK_SECONDS),
+        })
+        req["sign_by_unix"] = sign_by
         return req
+
+    def _garden_terms(self, hashlock_hex, initiator, redeemer, amount,
+                      timelock_blocks, htlc, token) -> dict:
+        return {
+            "order_id": garden_order_id(
+                self.chain_id, hashlock_hex, initiator, redeemer,
+                int(timelock_blocks), int(amount), htlc),
+            "initiator": to_checksum_address(initiator),
+            "redeemer": to_checksum_address(redeemer),
+            "amount": str(int(amount)),
+            "timelock_blocks": int(timelock_blocks),
+            "htlc": to_checksum_address(htlc),
+            "token": to_checksum_address(token),
+        }
+
+    def _entry_garden_terms(self, hashlock_hex, entry) -> dict:
+        return self._garden_terms(
+            hashlock_hex, entry["initiator"], entry["redeemer"],
+            int(entry["amount"]), int(entry["timelock_blocks"]),
+            entry["htlc"], entry["token"])
 
     def claim_request(self, hashlock_hex: str, preimage_hex: str,
                       from_addr: str | None = None) -> dict:
@@ -1198,9 +1867,12 @@ class GardenHTLC(EthHTLC):
             self._require_open_order(entry)
         if self.block_number() > int(initiated_at) + int(timelock):
             raise RuntimeError("ETH swap already timed out")
-        return self._request_to(
+        req = self._request_to(
             entry["htlc"], garden_redeem_data(entry["order_id"], preimage_hex),
-            from_addr=from_addr, gas_buffer=SETTLEMENT_GAS_BUFFER)
+            from_addr=from_addr, gas_limit=GARDEN_CLAIM_GAS_LIMIT)
+        req["garden"] = self._entry_garden_terms(hashlock_hex, entry)
+        req["token"] = to_checksum_address(entry["token"])
+        return req
 
     def refund_request(self, hashlock_hex: str,
                        from_addr: str | None = None) -> dict:
@@ -1209,21 +1881,50 @@ class GardenHTLC(EthHTLC):
             self._require_open_order(entry)
         if self.block_number() <= int(initiated_at) + int(timelock):
             raise RuntimeError("ETH refund timeout not reached")
-        return self._request_to(
+        req = self._request_to(
             entry["htlc"], garden_refund_data(entry["order_id"]),
             from_addr=from_addr, gas_buffer=SETTLEMENT_GAS_BUFFER)
+        req["garden"] = self._entry_garden_terms(hashlock_hex, entry)
+        req["token"] = to_checksum_address(entry["token"])
+        return req
 
 
 def build_eth_htlc(cfg, state_dir=None):
     """Create the Ethereum adapter selected by the network profile."""
     adapter = str(getattr(cfg, "eth_adapter", "htlc3") or "htlc3").lower()
+    expected_chain_id = int(
+        getattr(cfg, "eth_expected_chain_id", 0) or cfg.eth_chain_id)
+    token_codehashes = {
+        tok.address: getattr(tok, "codehash", "")
+        for tok in cfg.eth_tokens.values()
+        if getattr(tok, "codehash", "")}
+    require_codehash = bool(getattr(cfg, "require_htlc_codehash", False))
     if adapter == "garden":
         token_htlcs = {
             tok.address: tok.htlc
             for tok in cfg.eth_tokens.values()
             if getattr(tok, "htlc", "")}
+        htlc_codehashes = {
+            tok.htlc: getattr(tok, "htlc_codehash", "")
+            for tok in cfg.eth_tokens.values()
+            if getattr(tok, "htlc", "")
+            and getattr(tok, "htlc_codehash", "")}
         registry = Path(state_dir) / "eth_orders.json" if state_dir else None
-        return GardenHTLC(cfg.eth_rpc, cfg.eth_chain_id, token_htlcs,
-                          cfg.eth_confirmations, registry_path=registry)
-    return EthHTLC(cfg.eth_rpc, cfg.eth_htlc, cfg.eth_chain_id,
-                   cfg.eth_confirmations)
+        return GardenHTLC(
+            cfg.eth_rpc, cfg.eth_chain_id, token_htlcs,
+            cfg.eth_confirmations, registry_path=registry,
+            expected_chain_id=expected_chain_id,
+            htlc_codehashes=htlc_codehashes,
+            token_codehashes=token_codehashes,
+            require_codehash=require_codehash,
+            sign_ttl_seconds=int(getattr(
+                cfg, "garden_lock_sign_ttl_seconds", 900) or 900),
+            max_timelock_blocks=max(1, int(
+                getattr(cfg, "max_t1_seconds", 0) or 86_400)
+                // GardenHTLC.BLOCK_SECONDS))
+    return EthHTLC(
+        cfg.eth_rpc, cfg.eth_htlc, cfg.eth_chain_id,
+        cfg.eth_confirmations, expected_chain_id=expected_chain_id,
+        expected_codehash=getattr(cfg, "eth_htlc_codehash", ""),
+        token_codehashes=token_codehashes,
+        require_codehash=require_codehash)

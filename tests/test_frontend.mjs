@@ -62,6 +62,11 @@ function makeContext() {
     clearInterval,
     document,
     localStorage,
+    crypto: webcrypto,
+    TextEncoder,
+    TextDecoder,
+    location: { host: "swap.example.com", hostname: "swap.example.com",
+      origin: "https://swap.example.com", protocol: "https:" },
     navigator: { language: "en", clipboard: null },
     addEventListener() {},
     fetch: async () => { throw new Error("fetch is not used in these tests"); },
@@ -70,6 +75,8 @@ function makeContext() {
   ctx.globalThis = ctx;
   vm.runInContext(fs.readFileSync(path.join(WEB, "i18n.js"), "utf8"), ctx,
     { filename: "i18n.js" });
+  vm.runInContext(fs.readFileSync(path.join(WEB, "qsc_keys.js"), "utf8"), ctx,
+    { filename: "qsc_keys.js" });
   vm.runInContext(fs.readFileSync(path.join(WEB, "app.js"), "utf8"), ctx,
     { filename: "app.js" });
   return { ctx, getEl };
@@ -111,6 +118,8 @@ function makeWalletContext() {
       removeItem: (k) => store.delete(k),
     },
     navigator: { language: "en" },
+    location: { host: "swap.example.com", hostname: "swap.example.com",
+      origin: "https://swap.example.com", protocol: "https:" },
     addEventListener() {},
     fetch: async () => { throw new Error("fetch is not used in these tests"); },
   });
@@ -176,6 +185,28 @@ function quote(ctx, getEl, { direction, amount, st, asset = "USDC" }) {
     hintClass: getEl("#formHint").className,
     out: getEl("#amountOut").value,
   };
+}
+
+function loginMessage(address, overrides = {}) {
+  const now = Math.floor(Date.now() / 1000);
+  const f = {
+    Domain: "swap.example.com",
+    Origin: "https://swap.example.com",
+    Network: "sepolia",
+    Address: address,
+    Nonce: "ab".repeat(16),
+    Issued: String(now),
+    Expires: String(now + 300),
+    ...overrides,
+  };
+  return ["QSwap login", ...Object.entries(f)
+    .map(([k, v]) => `${k}: ${v}`)].join("\n");
+}
+
+function seedTerms(ctx, id) {
+  vm.runInContext(
+    `saveSwapTerms(${JSON.stringify(id)}, { direction: "eth_to_qsc" })`,
+    ctx);
 }
 
 function browserWallet(ctx, tokens = { USDC: "9940.2745", USDT: "10000" }) {
@@ -1296,7 +1327,8 @@ test("QSC login saves the session token and api() sends it in a header", async (
   ctx.fetch = async (p) => ({
     ok: true,
     json: async () => (p === "/api/login/challenge"
-      ? { message: "hello" } : { ok: true, token: "tok-1" }),
+      ? { message: loginMessage("Qmaker") }
+      : { ok: true, token: "tok-1" }),
   });
   await vm.runInContext("QSC_WALLET.signIn()", ctx);
   assert.equal(ctx.sessionStorage.getItem("qswap.qsc.token.v1"), "tok-1");
@@ -1328,17 +1360,21 @@ test("claim runs automatically when it is available, and only once", () => {
   state.status = makeStatus({ user: { qsc: "Qtaker", qsc_hex: "aa", scheme: "ml_dsa_44" } });
   ctx.QSC_WALLET = { wal: { sk: "ab".repeat(2560) }, getToken: () => "" };
   const calls = [];
-  ctx.doAction = (action) => { calls.push(action); };
+  ctx.doAction = (action, opts) => { calls.push([action, !!(opts && opts.auto)]); };
   state.active = {
     id: "0x" + "a".repeat(64), direction: "eth_to_qsc", mine: true,
     status: "in_progress",
     actions: { claim: { available: true, reason: "" }, refund: { available: false, reason: "" } },
   };
+  // H8: without locally stored agreed terms nothing auto-signs.
+  assert.equal(vm.runInContext("maybeAutoAction()", ctx), false);
+  assert.deepEqual(calls, []);
+  seedTerms(ctx, state.active.id);
   assert.equal(vm.runInContext("maybeAutoAction()", ctx), true);
-  assert.deepEqual(calls, ["claim"]);
+  assert.deepEqual(calls, [["claim", true]]);
   // the same swap does not start a second claim, for example after a wallet reject
   assert.equal(vm.runInContext("maybeAutoAction()", ctx), false);
-  assert.deepEqual(calls, ["claim"]);
+  assert.deepEqual(calls, [["claim", true]]);
 });
 
 test("auto claim skips swaps that are not mine or need a locked wallet", () => {
@@ -1385,6 +1421,7 @@ test("refund runs automatically, and wins over claim after a timeout", () => {
   };
   // ETH -> QSC refund is on Ethereum: wait for the browser ETH wallet
   state.active = { ...view };
+  seedTerms(ctx, view.id);
   assert.equal(vm.runInContext("maybeAutoAction()", ctx), false);
   ethWal.mode = "browser";
   ethWal.address = "0x" + "a".repeat(40);
@@ -1407,6 +1444,7 @@ test("QSC -> token refund needs the unlocked QSC wallet", () => {
     id: "0x" + "d".repeat(64), direction: "qsc_to_eth", mine: true,
     actions: { refund: { available: true, reason: "" } },
   };
+  seedTerms(ctx, state.active.id);
   assert.equal(vm.runInContext("maybeAutoAction()", ctx), false);
   ctx.QSC_WALLET.wal.sk = "ab".repeat(2560);
   assert.equal(vm.runInContext("maybeAutoAction()", ctx), true);
@@ -1433,7 +1471,15 @@ test("history shows one current step line, including a maker step", () => {
   assert.ok(!html.includes("Claim QSC"));
 });
 
-test("browser key derivation and swap secret hashes match the QSC node", async () => {
+test("browser key derivation and swap secret hashes match the QSC node", async (t) => {
+  // web/vendor/ is not in every checkout (it is deployed separately);
+  // skip rather than fail when the bundles are absent.
+  for (const f of ["vendor/qsc_pq.js", "vendor/bip39.js"]) {
+    if (!fs.existsSync(path.join(WEB, f))) {
+      t.skip(`web/${f} not present in this checkout`);
+      return;
+    }
+  }
   const ctx = vm.createContext({
     crypto: webcrypto, TextEncoder, TextDecoder, console,
   });
@@ -1469,4 +1515,412 @@ test("browser key derivation and swap secret hashes match the QSC node", async (
   const ok = await vm.runInContext(
     `QSC_BIP39.checksumOk(${JSON.stringify(m)}.split(" "))`, ctx);
   assert.equal(ok, true);
+});
+
+test("sha256 hash rule makes hash_qsc equal hash_eth (pre-fork)", async () => {
+  // qsc_keys.js alone (no vendor bundles): when the server reports
+  // hash_rule "sha256" (pre-Keccak-fork heights only), the browser
+  // sends identical hashlocks. Post-fork the server always reports
+  // "keccak512" and the mainnet guard applies.
+  const ctx = vm.createContext({
+    crypto: webcrypto, TextEncoder, TextDecoder, console,
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  vm.runInContext(fs.readFileSync(path.join(WEB, "qsc_keys.js"), "utf8"),
+    ctx, { filename: "qsc_keys.js" });
+  const secret = "000102030405060708090a0b0c0d0e0f" +
+    "101112131415161718191a1b1c1d1e1f";
+  const sha = await vm.runInContext(
+    `QSC_KEYS.secretHashes("${secret}", "sha256")`, ctx);
+  assert.equal(sha.hash_qsc, sha.hash_eth);
+  assert.equal(sha.hash_qsc.length, 64);
+  const kec = await vm.runInContext(
+    `QSC_KEYS.secretHashes("${secret}", "keccak512")`, ctx);
+  assert.equal(kec.hash_qsc.length, 128);
+  assert.notEqual(kec.hash_qsc, kec.hash_eth);
+});
+
+/* ---- H8 signing-intent verification ------------------------------- */
+test("login challenge must match this origin, wallet and expiry", async () => {
+  const { ctx } = makeWalletContext();
+  vm.runInContext(`
+    QSC_WALLET.setWallet({ address: "Qmaker", pk: "cd".repeat(1312),
+      scheme: "ml_dsa_44" }, "ab".repeat(2560));
+  `, ctx);
+  const verify = (msg) => vm.runInContext(
+    `QSC_WALLET.verifyLoginMessage(${JSON.stringify(msg)})`, ctx);
+  assert.equal(verify(loginMessage("Qmaker")).Address, "Qmaker");
+  const now = Math.floor(Date.now() / 1000);
+  for (const bad of [
+    loginMessage("Qmaker", { Domain: "evil.example.com" }),
+    loginMessage("Qmaker", { Origin: "https://evil.example.com" }),
+    loginMessage("Qother"),
+    loginMessage("Qmaker", { Issued: String(now - 1000),
+      Expires: String(now - 700) }),
+    loginMessage("Qmaker", { Expires: String(now + 100000) }),
+    loginMessage("Qmaker") + "\nExtra: line",
+    "hello",
+  ]) {
+    assert.throws(() => verify(bad), /Refusing to sign/);
+  }
+  // signIn refuses before the signer is ever called.
+  let signed = 0;
+  ctx.QSCPQ = { sign: () => { signed += 1; return "00"; } };
+  ctx.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      message: loginMessage("Qmaker",
+        { Origin: "https://evil.example.com" }) }),
+  });
+  await assert.rejects(vm.runInContext("QSC_WALLET.signIn()", ctx),
+    /Refusing to sign/);
+  assert.equal(signed, 0);
+});
+
+const word = (hex) => String(hex).replace(/^0x/, "").padStart(64, "0");
+const addrWord = (a) => "0".repeat(24) + a.slice(2).toLowerCase();
+const uintWord = (n) => BigInt(n).toString(16).padStart(64, "0");
+
+function ethView(overrides = {}) {
+  return {
+    id: "swap1", direction: "eth_to_qsc", eth_asset: "USDC",
+    eth_asset_label: "USDC", amount_eth: "105", amount_qsc: "1000",
+    amount_eth_wei: "105000000", amount_qsc_shor: "1000000000000",
+    eth_token: "0x" + "1".repeat(40),
+    taker_eth: "0x" + "c".repeat(40), maker_eth: "0x" + "b".repeat(40),
+    taker_qsc: "aa".repeat(32), maker_qsc: "bb".repeat(32),
+    hash_eth: "11".repeat(32), hash_qsc: "22".repeat(64),
+    eth_timeout: 1900000000, qsc_unlock_height: 100,
+    qsc_refund_height: 200, ...overrides,
+  };
+}
+function ethStatus(ctx, view) {
+  const state = vm.runInContext("state", ctx);
+  state.status = makeStatus({
+    t1_seconds: 7200, t2_seconds: 3600,
+    user: { qsc: "Qtaker", qsc_hex: view.taker_qsc, scheme: "ml_dsa_44" },
+    eth: { rpc: "http://127.0.0.1:8547", chain_id: 31337, block: 100,
+      htlc: "0x" + "9".repeat(40) },
+    eth_assets: [{
+      symbol: "USDC", label: "USDC", address: view.eth_token, decimals: 6,
+      min_amount: "0.1", buy_price: "0.105", sell_price: "0.095",
+      sell_enabled: true, native: false, htlc: "0x" + "9".repeat(40),
+    }],
+  });
+  return state;
+}
+function lockRequest(view, overrides = {}) {
+  const htlc = "0x" + "9".repeat(40);
+  return {
+    kind: "lock_eth", chain: "eth", to: htlc, value: "0",
+    chain_id: 31337, token: view.eth_token,
+    data: "0xecac467d" + word(view.hash_eth) + addrWord(view.maker_eth)
+      + addrWord(view.eth_token) + uintWord(view.amount_eth_wei)
+      + uintWord(view.eth_timeout),
+    approvals: [{
+      to: view.eth_token, value: "0", chain_id: 31337,
+      data: "0x095ea7b3" + addrWord(htlc)
+        + uintWord(view.amount_eth_wei),
+    }],
+    terms: { ...view },
+    ...overrides,
+  };
+}
+
+test("ETH lock calldata is verified against the agreed terms", async () => {
+  const { ctx } = makeContext();
+  const view = ethView();
+  ethStatus(ctx, view);
+  ctx.QSC_WALLET = { wal: { sk: "ab" }, getToken: () => "" };
+  const verify = (req, opts = {}) => vm.runInContext(
+    `verifyTxRequest(${JSON.stringify(view)}, ${JSON.stringify(req)}, `
+    + `${JSON.stringify(opts)})`, ctx);
+  // No stored terms: manual confirmation, never automatic.
+  const manual = await verify(lockRequest(view));
+  assert.equal(manual.needsConfirm, true);
+  await assert.rejects(verify(lockRequest(view), { auto: true }),
+    /Refusing to sign/);
+  seedTerms(ctx, view.id);
+  vm.runInContext(`saveSwapTerms(${JSON.stringify(view.id)}, `
+    + `${JSON.stringify(view)})`, ctx);
+  const ok = await verify(lockRequest(view), { auto: true });
+  assert.equal(ok.needsConfirm, false);
+
+  const htlc = "0x" + "9".repeat(40);
+  const evil = "0x" + "e".repeat(40);
+  const tampered = [
+    // recipient redirected
+    lockRequest(view, { data: "0xecac467d" + word(view.hash_eth)
+      + addrWord(evil) + addrWord(view.eth_token)
+      + uintWord(view.amount_eth_wei) + uintWord(view.eth_timeout) }),
+    // amount inflated
+    lockRequest(view, { data: "0xecac467d" + word(view.hash_eth)
+      + addrWord(view.maker_eth) + addrWord(view.eth_token)
+      + uintWord("999000000") + uintWord(view.eth_timeout) }),
+    // approval spender redirected
+    lockRequest(view, { approvals: [{ to: view.eth_token, value: "0",
+      chain_id: 31337, data: "0x095ea7b3" + addrWord(evil)
+        + uintWord(view.amount_eth_wei) }] }),
+    // unlimited approval
+    lockRequest(view, { approvals: [{ to: view.eth_token, value: "0",
+      chain_id: 31337, data: "0x095ea7b3" + addrWord(htlc)
+        + "f".repeat(64) }] }),
+    // unknown selector (transfer)
+    lockRequest(view, { data: "0xa9059cbb" + addrWord(evil)
+      + uintWord(view.amount_eth_wei) }),
+    // wrong contract / chain / value
+    lockRequest(view, { to: evil }),
+    lockRequest(view, { chain_id: 1 }),
+    lockRequest(view, { value: "1000" }),
+    // hashlock swapped
+    lockRequest(view, { data: "0xecac467d" + word("33".repeat(32))
+      + addrWord(view.maker_eth) + addrWord(view.eth_token)
+      + uintWord(view.amount_eth_wei) + uintWord(view.eth_timeout) }),
+  ];
+  for (const req of tampered) {
+    await assert.rejects(verify(req, { auto: true }), /Refusing to sign/);
+  }
+});
+
+test("ETH claim secret and refund hashlock are verified", async () => {
+  const { ctx } = makeContext();
+  const secret = "42".repeat(32);
+  const hashes = await vm.runInContext(
+    `QSC_KEYS.secretHashes("${secret}", "keccak512")`, ctx);
+  const view = ethView({ direction: "qsc_to_eth",
+    hash_eth: hashes.hash_eth, hash_qsc: hashes.hash_qsc });
+  ethStatus(ctx, view);
+  ctx.QSC_WALLET = { wal: { sk: "ab" }, getToken: () => "" };
+  vm.runInContext(`saveSwapTerms(${JSON.stringify(view.id)}, `
+    + `${JSON.stringify(view)})`, ctx);
+  const htlc = "0x" + "9".repeat(40);
+  const claim = {
+    kind: "claim_eth", to: htlc, value: "0", chain_id: 31337,
+    data: "0x84cc9dfb" + word(view.hash_eth) + word(secret),
+    terms: { ...view },
+  };
+  const verify = (v, req) => vm.runInContext(
+    `verifyTxRequest(${JSON.stringify(v)}, ${JSON.stringify(req)}, `
+    + `{ auto: true })`, ctx);
+  assert.equal((await verify(view, claim)).needsConfirm, false);
+  const badSecret = { ...claim,
+    data: "0x84cc9dfb" + word(view.hash_eth) + word("43".repeat(32)) };
+  await assert.rejects(verify(view, badSecret), /Refusing to sign/);
+
+  const refundView = ethView();
+  ethStatus(ctx, refundView);
+  vm.runInContext(`saveSwapTerms(${JSON.stringify(refundView.id)}, `
+    + `${JSON.stringify(refundView)})`, ctx);
+  const refund = {
+    kind: "refund_eth", to: htlc, value: "0", chain_id: 31337,
+    data: "0x7249fbb6" + word(refundView.hash_eth),
+    terms: { ...refundView },
+  };
+  assert.equal((await verify(refundView, refund)).needsConfirm, false);
+  const badRefund = { ...refund,
+    data: "0x7249fbb6" + word("33".repeat(32)) };
+  await assert.rejects(verify(refundView, badRefund), /Refusing to sign/);
+});
+
+/* Minimal protobuf encoder + signable-hash builder mirroring
+   QSC_node, to build a genuine QSC claim request in the test. */
+function protoVarint(n) {
+  let v = BigInt(n);
+  const out = [];
+  do {
+    let b = Number(v & 0x7fn);
+    v >>= 7n;
+    if (v) b |= 0x80;
+    out.push(b);
+  } while (v);
+  return Buffer.from(out);
+}
+function protoBytes(num, bytes) {
+  return Buffer.concat([protoVarint((num << 3) | 2),
+    protoVarint(bytes.length), bytes]);
+}
+function protoUint(num, n) {
+  return Buffer.concat([protoVarint(num << 3), protoVarint(n)]);
+}
+const u64be = (n) => {
+  const b = Buffer.alloc(8);
+  b.writeBigUInt64BE(BigInt(n));
+  return b;
+};
+const u32be = (n) => {
+  const b = Buffer.alloc(4);
+  b.writeUInt32BE(n);
+  return b;
+};
+
+test("QSC claim is decoded, hash-checked and terms-checked", async () => {
+  const { ctx } = makeContext();
+  const secret = Buffer.from("42".repeat(32), "hex");
+  const hashes = await vm.runInContext(
+    `QSC_KEYS.secretHashes("${secret.toString("hex")}", "keccak512")`, ctx);
+  const pk = "cd".repeat(1312);
+  const view = ethView({ hash_eth: hashes.hash_eth,
+    hash_qsc: hashes.hash_qsc });
+  ethStatus(ctx, view);
+  ctx.QSC_WALLET = { wal: { sk: "ab", pk, scheme: "ml_dsa_44" },
+    getToken: () => "" };
+  vm.runInContext(`saveSwapTerms(${JSON.stringify(view.id)}, `
+    + `${JSON.stringify(view)})`, ctx);
+
+  const chainId = Buffer.from("77".repeat(64), "hex");
+  const lockId = Buffer.from("55".repeat(64), "hex");
+  const buildClaim = (beneficiaryHex, amount) => {
+    const record = Buffer.concat([
+      protoBytes(1, lockId),
+      protoBytes(2, Buffer.from(view.maker_qsc, "hex")),
+      protoBytes(3, Buffer.from(beneficiaryHex, "hex")),
+      protoBytes(4, Buffer.from("99".repeat(32), "hex")),
+      protoUint(5, amount),
+      protoUint(6, view.qsc_unlock_height),
+      protoUint(7, view.qsc_refund_height),
+      protoBytes(8, Buffer.from(view.hash_qsc, "hex")),
+    ]);
+    const body = Buffer.concat([
+      protoBytes(1, lockId), protoBytes(2, secret),
+      protoBytes(3, record),
+    ]);
+    const fee = 1000;
+    const nonce = 7;
+    const tx = Buffer.concat([
+      protoUint(2, fee),
+      protoBytes(3, Buffer.from(pk, "hex")),
+      protoUint(5, nonce),
+      protoBytes(30, body),
+      protoUint(32, 3),
+      protoUint(33, 2),
+    ]);
+    const payload = Buffer.concat([
+      Buffer.from("QSC-CLAIM-TIMELOCK-V1"), chainId, lockId, secret,
+      record, u64be(fee),
+    ]);
+    const keccak = (b) => Buffer.from(vm.runInContext(
+      `QSC_KEYS.keccak512(new Uint8Array(${JSON.stringify([...b])}))`, ctx));
+    const payloadHash = keccak(payload);
+    const signable = Buffer.concat([
+      Buffer.from("QSC-TX-V2"), chainId, Buffer.from([22]), u32be(2),
+      u64be(nonce), payloadHash, u32be(3),
+    ]);
+    return {
+      kind: "claim_qsc", chain: "qsc",
+      tx: tx.toString("base64"), hash: keccak(signable).toString("hex"),
+      chain_id: chainId.toString("hex"), nonce, fee, size: tx.length,
+      terms: { ...view },
+    };
+  };
+  const verify = (req) => vm.runInContext(
+    `verifyTxRequest(${JSON.stringify(view)}, ${JSON.stringify(req)}, `
+    + `{ auto: true })`, ctx);
+  const good = buildClaim(view.taker_qsc, view.amount_qsc_shor);
+  assert.equal((await verify(good)).needsConfirm, false);
+  // Hash that does not commit to the decoded tx (blind-signing bait).
+  await assert.rejects(verify({ ...good, hash: "00".repeat(64) }),
+    /Refusing to sign/);
+  // Beneficiary redirected, with a correctly recomputed hash.
+  await assert.rejects(verify(buildClaim("ee".repeat(32),
+    view.amount_qsc_shor)), /Refusing to sign/);
+  // Amount inflated, correctly recomputed hash.
+  await assert.rejects(verify(buildClaim(view.taker_qsc, "999000000000")),
+    /Refusing to sign/);
+  // Undecodable / missing transaction fails closed.
+  await assert.rejects(verify({ ...good, tx: "not-base64!!" }),
+    /Refusing to sign/);
+  await assert.rejects(verify({ ...good, tx: "", chain_id: "" }),
+    /Refusing to sign/);
+});
+
+test("Garden redeem order id is recomputed from its terms", async () => {
+  const { ctx } = makeContext();
+  const secret = "42".repeat(32);
+  const hashes = await vm.runInContext(
+    `QSC_KEYS.secretHashes("${secret}", "keccak512")`, ctx);
+  const view = ethView({ direction: "qsc_to_eth",
+    hash_eth: hashes.hash_eth, hash_qsc: hashes.hash_qsc });
+  ethStatus(ctx, view);
+  ctx.QSC_WALLET = { wal: { sk: "ab" }, getToken: () => "" };
+  vm.runInContext(`saveSwapTerms(${JSON.stringify(view.id)}, `
+    + `${JSON.stringify(view)})`, ctx);
+  const htlc = "0x" + "9".repeat(40);
+  const garden = {
+    initiator: view.maker_eth, redeemer: view.taker_eth,
+    amount: view.amount_eth_wei, timelock_blocks: 300,
+    htlc, token: view.eth_token,
+  };
+  // Independent order-id computation: sha256(abi.encode(chainId,
+  // secretHash, initiator, redeemer, timelockBlocks, amount, htlc)).
+  const { createHash } = await import("node:crypto");
+  const enc = Buffer.concat([
+    Buffer.from(uintWord(31337), "hex"),
+    Buffer.from(view.hash_eth, "hex"),
+    Buffer.from(addrWord(garden.initiator), "hex"),
+    Buffer.from(addrWord(garden.redeemer), "hex"),
+    Buffer.from(uintWord(garden.timelock_blocks), "hex"),
+    Buffer.from(uintWord(garden.amount), "hex"),
+    Buffer.from(addrWord(htlc), "hex"),
+  ]);
+  garden.order_id = createHash("sha256").update(enc).digest("hex");
+  const req = {
+    kind: "claim_eth", to: htlc, value: "0", chain_id: 31337,
+    data: "0xf7ff7207" + word(garden.order_id) + uintWord(64)
+      + uintWord(32) + word(secret) + "0".repeat(64),
+    garden, terms: { ...view },
+  };
+  const verify = (r) => vm.runInContext(
+    `verifyTxRequest(${JSON.stringify(view)}, ${JSON.stringify(r)}, `
+    + `{ auto: true })`, ctx);
+  assert.equal((await verify(req)).needsConfirm, false);
+  // Redeemer redirected in the terms: order id no longer matches.
+  await assert.rejects(verify({ ...req,
+    garden: { ...garden, redeemer: "0x" + "e".repeat(40) } }),
+  /Refusing to sign/);
+  // No Garden terms: cannot verify recipient/amount, never automatic.
+  const bare = { ...req };
+  delete bare.garden;
+  await assert.rejects(verify(bare), /Refusing to sign/);
+  const manual = await vm.runInContext(
+    `verifyTxRequest(${JSON.stringify(view)}, ${JSON.stringify(bare)}, {})`,
+    ctx);
+  assert.equal(manual.needsConfirm, true);
+});
+
+test("swap secrets expire, legacy entries still recover (H9)", () => {
+  const { ctx } = makeContext();
+  const secret = "ab".repeat(32);
+  vm.runInContext(`saveSwapSecret("s1", "${secret}")`, ctx);
+  assert.equal(vm.runInContext(`getSwapSecret("s1")`, ctx), secret);
+  const stored = JSON.parse(ctx.localStorage.getItem("qswap.secrets.v1"));
+  assert.equal(stored.s1.secret, secret);
+  assert.ok(Math.abs(Date.now() - stored.s1.at) < 60000);
+  // Legacy plain-string entry (pre-hardening) is still readable.
+  ctx.localStorage.setItem("qswap.secrets.v1",
+    JSON.stringify({ old: secret }));
+  assert.equal(vm.runInContext(`getSwapSecret("old")`, ctx), secret);
+  // Entries older than 7 days are pruned on load.
+  ctx.localStorage.setItem("qswap.secrets.v1", JSON.stringify({
+    stale: { secret, at: Date.now() - 8 * 24 * 3600 * 1000 },
+    fresh: { secret, at: Date.now() },
+  }));
+  assert.equal(vm.runInContext(`getSwapSecret("stale")`, ctx), "");
+  assert.equal(vm.runInContext(`getSwapSecret("fresh")`, ctx), secret);
+  assert.deepEqual(
+    Object.keys(JSON.parse(ctx.localStorage.getItem("qswap.secrets.v1"))),
+    ["fresh"]);
+});
+
+test("maker desk hidden off the admin origin (M15)", () => {
+  const { ctx } = makeContext();
+  const allowed = () => vm.runInContext("makerDeskAllowed()", ctx);
+  vm.runInContext("state.status = { is_maker: true }", ctx);
+  assert.equal(allowed(), true); // single-origin legacy desk
+  vm.runInContext(`state.status = { is_maker: true, maker_desk:
+    { separate_origin: true, on_admin_origin: false } }`, ctx);
+  assert.equal(allowed(), false);
+  vm.runInContext(`state.status = { is_maker: true, maker_desk:
+    { separate_origin: true, on_admin_origin: true } }`, ctx);
+  assert.equal(allowed(), true);
 });

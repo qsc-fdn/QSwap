@@ -4,7 +4,32 @@ __pycache__/
 *.pyc
 .pytest_cache/
 *.egg-info/
-*.json.state
+
+# Secrets and runtime state (review M1/M15): never commit keys, session
+# secrets, environment files, keystores or swap state, wherever they
+# were dropped in the tree -- not only under state/.
+*.key
+*.pem
+*.p12
+*.pfx
+session_secret
+.session_secret
+web.env
+*.env
+.env
+.env.*
+!.env.example
+!*.env.example
+keystore/
+keystores/
+*.keystore
+*keystore*.json
+qsc_key.json
+*_qsc.json
+*_eth.key
+eth_orders.json
+admin_sessions.json
 state/
+*.json.state
 *.accept.json
 deploy/*.sh

@@ -1584,6 +1584,10 @@ def _mainnet_client(tmp_path, monkeypatch, *, allow_env=None,
     else:
         monkeypatch.setenv("QSC_SWAP_ALLOW_TRUSTED_HASH_LINK", allow_env)
     cfg = load_config("mainnet")
+    # M16: shipped mainnet placeholders (example.com node, public
+    # RPC) refuse startup; point the profile at operator endpoints.
+    cfg.qsc_node = "qsc-node.qsc-foundation.org:19009"
+    cfg.eth_rpc = "https://eth-rpc.qsc-foundation.org"
     clock = Clock(now=int(time.time()))
     qsc = FakeQsc(clock=clock)
     eth = FakeEth(clock)
@@ -1614,6 +1618,13 @@ def _browser_hash_body(direction="eth_to_qsc"):
     return body
 
 
+def _with_quote(client, body):
+    # Mainnet requires a live quote_id (M6), as the browser sends.
+    body = dict(body)
+    body["quote_id"] = client.get("/api/status").get_json()["quote"]["id"]
+    return body
+
+
 def test_mainnet_browser_secret_swap_refused_without_opt_in(
         tmp_path, monkeypatch):
     # Only the exact value "1" opts in; anything else stays closed.
@@ -1635,8 +1646,8 @@ def test_mainnet_browser_secret_swap_refused_without_opt_in(
     assert client.get("/api/swaps").get_json() == []
     # Server-generated secrets are genuinely linked, not trusted:
     # that flow still works on mainnet without the opt-in.
-    res = client.post("/api/swaps", json={
-        "direction": "eth_to_qsc", "amount": "105", "eth_asset": "USDC"})
+    res = client.post("/api/swaps", json=_with_quote(client, {
+        "direction": "eth_to_qsc", "amount": "105", "eth_asset": "USDC"}))
     assert res.status_code == 200, res.get_json()
     swap_id = res.get_json()["id"]
     res = client.post(f"/api/swaps/{swap_id}/accept")
@@ -1656,7 +1667,7 @@ def test_mainnet_browser_secret_swap_allowed_with_env_opt_in(
     assert client.get("/api/status").get_json()[
         "browser_secret_swaps_enabled"] is True
     body = _browser_hash_body()
-    res = client.post("/api/swaps", json=body)
+    res = client.post("/api/swaps", json=_with_quote(client, body))
     assert res.status_code == 200, res.get_json()
     view = res.get_json()
     tx = eth.lock_token(FakeEthKey(BROWSER), body["hash_eth"],
@@ -1678,7 +1689,8 @@ def test_mainnet_accept_refuses_browser_order_after_restart_without_opt_in(
     client, qsc, eth, _app = _mainnet_client(
         tmp_path, monkeypatch, allow_env="1")
     body = _browser_hash_body()
-    view = client.post("/api/swaps", json=body).get_json()
+    view = client.post(
+        "/api/swaps", json=_with_quote(client, body)).get_json()
     tx = eth.lock_token(FakeEthKey(BROWSER), body["hash_eth"],
                         view["maker_eth"], view["tx_request"]["token"],
                         int(view["amount_eth_wei"]), view["eth_timeout"])
@@ -1696,6 +1708,21 @@ def test_mainnet_accept_refuses_browser_order_after_restart_without_opt_in(
     core2._worker_cycle()
     assert core2._load(core2.maker.store, body["hash_eth"]) is None
     assert qsc.locks == {}
+
+
+def test_mainnet_guard_holds_at_any_height(tmp_path, monkeypatch):
+    # No SHA-256 timelock activation: far past the old proposed
+    # height the link is still unverifiable and the guard still
+    # refuses browser-secret swaps without the explicit opt-in.
+    client, qsc, eth, _app = _mainnet_client(tmp_path, monkeypatch)
+    qsc.height_value = 10 ** 9
+    status = client.get("/api/status").get_json()
+    assert status["browser_secret_swaps_enabled"] is False
+    assert status["qsc"]["hash_rule"] == "keccak512"
+    assert status["qsc"]["hash_link_verifiable"] is False
+    assert "sha256_timelock_height" not in status["qsc"]
+    res = client.post("/api/swaps", json=_browser_hash_body())
+    assert res.status_code == 403, res.get_json()
 
 
 def test_sepolia_and_devnet_browser_secret_swaps_unaffected(tmp_path):
@@ -1731,6 +1758,8 @@ def test_mainnet_requires_secure_cookie(tmp_path, monkeypatch):
     cfg = load_config("sepolia")
     cfg.name = "custom"
     cfg.eth_chain_id = 1
+    cfg.qsc_node = "qsc-node.qsc-foundation.org:19009"
+    cfg.eth_rpc = "https://eth-rpc.qsc-foundation.org"
     clock = Clock(now=int(time.time()))
     with pytest.raises(ValueError, match="QSC_SWAP_COOKIE_SECURE"):
         create_app(
@@ -1795,7 +1824,7 @@ def test_security_headers_hsts_in_https_mode(tmp_path, monkeypatch):
     assert res.headers["Strict-Transport-Security"] == \
         "max-age=31536000; includeSubDomains"
     assert "upgrade-insecure-requests" in csp
-    assert "connect-src 'self' https://ethereum-rpc.publicnode.com" in csp
+    assert "connect-src 'self' https://eth-rpc.qsc-foundation.org" in csp
     # Behind the TLS proxy the forwarded proto also turns HSTS on.
     dev, *_ = _client(tmp_path / "dev")
     res = dev.get("/", headers={"X-Forwarded-Proto": "https"})
@@ -1831,3 +1860,229 @@ def test_deploy_templates_require_tls():
     # The trusted-hash-link opt-in ships commented out (off).
     assert "\n# QSC_SWAP_ALLOW_TRUSTED_HASH_LINK=1\n" in env
     assert "\nQSC_SWAP_ALLOW_TRUSTED_HASH_LINK" not in env
+
+
+# ---- H8 / M10 / M11 ---------------------------------------------------
+
+def _password_app(tmp_path, password="correct horse battery staple"):
+    cfg = load_config("sepolia")
+    clock = Clock(now=int(time.time()))
+    qsc = FakeQsc(clock=clock)
+    eth = FakeEth(clock)
+    _fund_taker(eth, "0x" + "a" * 40)
+    _fund_taker(eth, BROWSER)
+    app = create_app(
+        cfg, tmp_path / "state",
+        FakeQscKey(1), FakeEthKey("0x" + "a" * 40),
+        FakeQscKey(2), FakeEthKey("0x" + "b" * 40),
+        qsc=qsc, eth=eth, start_worker=False, password=password)
+    app.testing = True
+    return app
+
+
+def _session_cookie_value(client):
+    cookie = client.get_cookie("session")
+    assert cookie is not None and cookie.value
+    return cookie.value
+
+
+def _replay_cookie(app, value):
+    client = app.test_client()
+    client.set_cookie("session", value)
+    return client
+
+
+def test_login_challenge_binds_domain_origin_and_expiry(tmp_path):
+    from qsc.crypto.slhdsa import KeyPair
+    from qsc.crypto.address import address_to_string
+    client, *_ = _login_client(tmp_path)
+    key = KeyPair.generate("ml_dsa_44")
+    body = {"address": address_to_string(key.address),
+            "pk": bytes(key.pk).hex()}
+    res = client.post("/api/login/challenge", json=body,
+                      headers={"Origin": "https://swap.example.com",
+                               "Host": "swap.example.com"})
+    assert res.status_code == 200, res.get_json()
+    msg = res.get_json()["message"]
+    lines = msg.splitlines()
+    assert lines[0] == "QSwap login"
+    assert "Domain: swap.example.com" in lines
+    assert "Origin: https://swap.example.com" in lines
+    assert f"Address: {body['address']}" in lines
+    issued = int([ln for ln in lines
+                  if ln.startswith("Issued: ")][0].split()[1])
+    expires = int([ln for ln in lines
+                   if ln.startswith("Expires: ")][0].split()[1])
+    assert 0 < expires - issued <= 300
+    assert abs(issued - int(time.time())) < 60
+    assert res.get_json()["expires_at"] == expires
+    # A forged Origin for another host is not copied into the signed
+    # message; the origin falls back to this request's own host.
+    res = client.post("/api/login/challenge", json=body,
+                      headers={"Origin": "https://evil.example.com",
+                               "Host": "swap.example.com",
+                               "X-Forwarded-Proto": "https"})
+    msg = res.get_json()["message"]
+    assert "Origin: https://swap.example.com" in msg
+    assert "evil.example.com" not in msg
+
+
+def test_tx_request_carries_terms_and_status_maker_htlc(tmp_path):
+    client, *_ = _login_client(tmp_path)
+    status = client.get("/api/status").get_json()
+    assert status["maker"]["eth"].lower() == "0x" + "b" * 40
+    assert status["maker"]["qsc_hex"]
+    for asset in status["eth_assets"]:
+        assert asset["htlc"].lower() == \
+            load_config("sepolia").eth_htlc.lower()
+    view = client.post("/api/swaps", json={
+        "direction": "eth_to_qsc", "amount": "105", "eth_asset": "USDC",
+        "taker_eth": BROWSER}).get_json()
+    assert view["hash_eth"] and view["hash_qsc"]
+    terms = view["tx_request"]["terms"]
+    for key in ("direction", "amount_eth_wei", "amount_qsc_shor",
+                "eth_token", "taker_eth", "maker_eth", "taker_qsc",
+                "maker_qsc", "hash_eth", "hash_qsc", "eth_timeout",
+                "qsc_unlock_height", "qsc_refund_height"):
+        assert str(terms[key]) == str(view[key]), key
+
+
+def test_swap_creation_rate_limited_per_user_and_ip(tmp_path):
+    client, *_ = _login_client(tmp_path)
+    body = {"direction": "eth_to_qsc", "amount": "105",
+            "eth_asset": "USDC", "taker_eth": BROWSER}
+    for _ in range(20):
+        res = client.post("/api/swaps", json=body)
+        assert res.status_code == 200, res.get_json()
+    # The 21st creation in the window is refused, even from a new IP:
+    # the cap follows the wallet identity, not just the address.
+    res = client.post("/api/swaps", json=body,
+                      headers={"X-Real-IP": "203.0.113.99"})
+    assert res.status_code == 429
+    # Legit polling is not throttled by the write cap.
+    for _ in range(30):
+        assert client.get("/api/status").status_code == 200
+        assert client.get("/api/swaps").status_code == 200
+
+
+def test_swap_action_rate_limited(tmp_path):
+    client, *_ = _client(tmp_path)
+    for _ in range(60):
+        res = client.post("/api/swaps/" + "ab" * 32 + "/cancel")
+        assert res.status_code in (400, 404)
+    res = client.post("/api/swaps/" + "ab" * 32 + "/cancel")
+    assert res.status_code == 429
+
+
+def test_rate_limit_purge_uses_each_buckets_own_window(
+        tmp_path, monkeypatch):
+    # Regression: a 600 s-window call used to purge the 900 s
+    # password bucket, resetting password throttling early.
+    import qsc_swap.webapp as webapp
+    app = _password_app(tmp_path)
+    client = app.test_client()
+    monkeypatch.setattr(webapp.time, "sleep", lambda _s: None)
+    real_time = time.time
+    now = [real_time()]
+    monkeypatch.setattr(webapp.time, "time", lambda: now[0])
+    headers = {"X-Real-IP": "203.0.113.30"}
+    for _ in range(10):
+        res = client.post("/api/login", json={"password": "wrong"},
+                          headers=headers)
+        assert res.status_code == 401
+    assert client.post("/api/login",
+                       json={"password": "correct horse battery staple"},
+                       headers=headers).status_code == 429
+    # 700 s later a challenge call (600 s window) must not reset the
+    # password bucket (900 s window).
+    now[0] += 700
+    from qsc.crypto.slhdsa import KeyPair
+    from qsc.crypto.address import address_to_string
+    key = KeyPair.generate("ml_dsa_44")
+    res = client.post("/api/login/challenge", headers=headers, json={
+        "address": address_to_string(key.address),
+        "pk": bytes(key.pk).hex()})
+    assert res.status_code == 200, res.get_json()
+    assert client.post("/api/login",
+                       json={"password": "correct horse battery staple"},
+                       headers=headers).status_code == 429
+    # After the full 900 s window the bucket really does expire.
+    now[0] += 201
+    assert client.post("/api/login",
+                       json={"password": "correct horse battery staple"},
+                       headers=headers).status_code == 200
+
+
+def test_wallet_session_absolute_expiry(tmp_path):
+    client, *_ = _login_client(tmp_path)
+    core = client.application.extensions["qsc_swap"]
+    sid = core.new_session({"qsc": "aa"})
+    assert core.get_session(sid) is not None
+    # Activity slides the idle window but never the absolute cap.
+    rec = core.sessions[sid]
+    rec["born"] = time.time() - core.SESSION_ABSOLUTE_TTL - 1
+    rec["at"] = time.time()
+    assert core.get_session(sid) is None
+    assert sid not in core.sessions
+
+
+def test_password_logout_revokes_cookie(tmp_path):
+    app = _password_app(tmp_path)
+    client = app.test_client()
+    res = client.post("/api/login",
+                      json={"password": "correct horse battery staple"})
+    assert res.status_code == 200
+    cookie = _session_cookie_value(client)
+    assert client.get("/api/status").status_code == 200
+    assert client.post("/api/logout").status_code == 200
+    # Replaying the exact pre-logout cookie does not log back in.
+    replay = _replay_cookie(app, cookie)
+    assert replay.get("/api/status").status_code == 401
+
+
+def test_password_change_and_removal_revoke_admin_cookies(tmp_path):
+    app = _password_app(tmp_path)
+    client = app.test_client()
+    assert client.post(
+        "/api/login",
+        json={"password": "correct horse battery staple"}
+    ).status_code == 200
+    cookie = _session_cookie_value(client)
+    # Restart with the same password: the persisted revocation store
+    # keeps the session (absolute expiry still applies).
+    same = _password_app(tmp_path)
+    assert _replay_cookie(same, cookie).get(
+        "/api/status").status_code == 200
+    # Restart with a changed password: every old admin cookie dies,
+    # even though the Flask signing secret is unchanged.
+    changed = _password_app(tmp_path, password="a different strong password!")
+    assert _replay_cookie(changed, cookie).get(
+        "/api/status").status_code == 401
+    # Removing the password also revokes.
+    app2 = _password_app(tmp_path)
+    client2 = app2.test_client()
+    assert client2.post(
+        "/api/login",
+        json={"password": "correct horse battery staple"}
+    ).status_code == 200
+    cookie2 = _session_cookie_value(client2)
+    removed = _password_app(tmp_path, password=None)
+    assert _replay_cookie(removed, cookie2).get(
+        "/api/status").status_code == 401
+
+
+def test_password_session_absolute_expiry(tmp_path):
+    app = _password_app(tmp_path)
+    client = app.test_client()
+    assert client.post(
+        "/api/login",
+        json={"password": "correct horse battery staple"}
+    ).status_code == 200
+    assert client.get("/api/status").status_code == 200
+    core = app.extensions["qsc_swap"]
+    # Backdate the birth time past the absolute cap while keeping the
+    # session recently active: it must still expire.
+    for rec in core._admin_sessions.values():
+        rec["born"] = time.time() - core.SESSION_ABSOLUTE_TTL - 1
+        rec["at"] = time.time()
+    assert client.get("/api/status").status_code == 401

@@ -214,6 +214,15 @@ const I18N = (() => {
       "领取会自动开始。仅在未开始时点击按钮。",
     "Refund starts automatically. Use the button only if it does not start.":
       "退款会自动开始。仅在未开始时点击按钮。",
+    "Claim starts automatically after the transaction is verified against your agreed terms.":
+      "交易与你确认的条款核对无误后，领取会自动开始。",
+    "Use the button and confirm the decoded transaction terms before signing.":
+      "请点击按钮，并在签署前确认解码后的交易条款。",
+    "Refusing to sign: {why}": "拒绝签署：{why}",
+    "Refusing to sign the login request: {why}": "拒绝签署登录请求：{why}",
+    "This browser has no stored terms for this swap. Sign only if these decoded terms are the swap you agreed:":
+      "此浏览器没有保存此兑换的条款。仅当这些解码后的条款与你确认的兑换一致时才签署：",
+    "Transaction not confirmed.": "交易未确认。",
     "QSC block": "QSC 区块",
     "claim {claim} · refund {refund}": "领取 {claim} · 退款 {refund}",
     "ETH timeout": "ETH 超时",

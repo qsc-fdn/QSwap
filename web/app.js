@@ -579,8 +579,23 @@ function loadCoinbaseWallet() {
   const ready = window.QSwapCoinbaseWallet && window.QSwapCoinbaseWallet.createCoinbaseWalletSDK;
   if (ready) return Promise.resolve(ready);
   if (!cbLoader) {
-    cbLoader = new Promise((resolve, reject) => {
+    cbLoader = (async () => {
+      /* H9: pin the lazily loaded bundle with the SHA-384 from
+         /vendor-manifest.json when the operator generated one. */
+      let integrity = "";
+      try {
+        const res = await fetch("/vendor-manifest.json");
+        const manifest = await res.json();
+        const entry = manifest && manifest.files
+          && manifest.files["vendor/coinbase_wallet.js"];
+        if (entry && entry.integrity) integrity = entry.integrity;
+      } catch (e) { /* no manifest: local dev, load unpinned */ }
+      return new Promise((resolve, reject) => {
       const s = document.createElement("script");
+      if (integrity) {
+        s.integrity = integrity;
+        s.crossOrigin = "anonymous";
+      }
       s.src = "/vendor/coinbase_wallet.js";
       s.onload = () => {
         const lib = window.QSwapCoinbaseWallet && window.QSwapCoinbaseWallet.createCoinbaseWalletSDK;
@@ -592,7 +607,8 @@ function loadCoinbaseWallet() {
         reject(new Error(t("Coinbase Wallet library did not load.")));
       };
       (document.head || document.body).appendChild(s);
-    });
+      });
+    })();
   }
   return cbLoader;
 }
@@ -860,6 +876,676 @@ function removeLocalWallet() {
   toast(t("Browser wallet removed."), "ok");
 }
 
+/* ---- signing-intent verification (H8) -------------------------------
+   The server builds every browser transaction, so the page must not
+   blind-sign what it is handed. Before any signature, the exact
+   calldata (Ethereum) or protobuf transaction (QSC) is decoded and
+   checked field by field against the swap terms: recipient /
+   beneficiary, amount, token, HTLC contract, hashlock, secret,
+   timeout/heights, approval spender and amount, chain id. Unknown
+   selectors, unknown QSC transaction types/fields, and any mismatch
+   fail closed: nothing is signed.
+
+   Terms the user agreed are captured locally at swap creation
+   (amounts from the quote on screen, parties and contracts from
+   status, hashlocks generated here) and stored per swap. Claim and
+   refund auto-start only when those stored terms verify; without
+   them (another browser, cleared storage) a manual action shows the
+   decoded terms and needs explicit confirmation. */
+const TERMS_KEY = "qswap.terms.v1";
+function loadSwapTerms() {
+  try { return JSON.parse(localStorage.getItem(TERMS_KEY) || "{}") || {}; }
+  catch (e) { return {}; }
+}
+function saveSwapTerms(id, terms) {
+  try {
+    const all = loadSwapTerms();
+    all[id] = terms;
+    localStorage.setItem(TERMS_KEY, JSON.stringify(all));
+  } catch (e) { /* storage is blocked */ }
+}
+function getSwapTerms(id) { return loadSwapTerms()[id] || null; }
+function dropSwapTerms(id) {
+  try {
+    const all = loadSwapTerms();
+    if (all[id]) {
+      delete all[id];
+      localStorage.setItem(TERMS_KEY, JSON.stringify(all));
+    }
+  } catch (e) { /* ignore */ }
+}
+
+function signRefuse(why) {
+  throw new Error(t("Refusing to sign: {why}", { why }));
+}
+const normHex = (v) => String(v || "").trim().toLowerCase().replace(/^0x/, "");
+const isEthAddr = (v) => /^0x[0-9a-f]{40}$/.test(String(v || "").toLowerCase());
+const addrEq = (a, b) => isEthAddr(a) && isEthAddr(b)
+  && String(a).toLowerCase() === String(b).toLowerCase();
+const hexEq = (a, b) => normHex(a) !== "" && normHex(a) === normHex(b);
+function bigEq(a, b) {
+  try { return BigInt(a) === BigInt(b); } catch (e) { return false; }
+}
+function hexToBytesLocal(hex) {
+  const s = normHex(hex);
+  if (s.length % 2 || /[^0-9a-f]/.test(s)) signRefuse("bad hex data");
+  const out = new Uint8Array(s.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+const bytesToHexLocal = (b) => [...b]
+  .map((x) => x.toString(16).padStart(2, "0")).join("");
+function asciiBytes(text) {
+  const out = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i += 1) out[i] = text.charCodeAt(i) & 0x7f;
+  return out;
+}
+function concatBytes(...parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let off = 0;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+}
+function uint64be(value) {
+  let v = BigInt(value);
+  const out = new Uint8Array(8);
+  for (let i = 7; i >= 0; i -= 1) { out[i] = Number(v & 0xffn); v >>= 8n; }
+  if (v !== 0n) signRefuse("number out of range");
+  return out;
+}
+function uint32be(value) {
+  const v = Number(value);
+  return new Uint8Array([(v >>> 24) & 0xff, (v >>> 16) & 0xff,
+    (v >>> 8) & 0xff, v & 0xff]);
+}
+async function sha256Hex(bytes) {
+  if (typeof QSC_KEYS === "undefined" || !QSC_KEYS.sha256) {
+    signRefuse("hash helper did not load");
+  }
+  return bytesToHexLocal(await QSC_KEYS.sha256(bytes));
+}
+function keccak512Hex(bytes) {
+  if (typeof QSC_KEYS === "undefined" || !QSC_KEYS.keccak512) {
+    signRefuse("hash helper did not load");
+  }
+  return bytesToHexLocal(QSC_KEYS.keccak512(bytes));
+}
+
+/* Terms as the view/terms objects carry them, for comparison. */
+const TERM_KEYS = ["direction", "eth_asset", "eth_token",
+  "amount_eth_wei", "amount_qsc_shor", "taker_eth", "maker_eth",
+  "taker_qsc", "maker_qsc", "hash_eth", "hash_qsc"];
+function checkTermsAgainstView(view, terms, label) {
+  if (!terms) return;
+  for (const key of TERM_KEYS) {
+    const want = terms[key];
+    const got = view ? view[key] : null;
+    if (want == null || want === "" || got == null || got === "") continue;
+    const same = key.startsWith("amount_") ? bigEq(want, got)
+      : ["taker_eth", "maker_eth", "eth_token"].includes(key)
+        ? addrEq(want, got)
+        : normHex(want) === normHex(got)
+          || String(want).toLowerCase() === String(got).toLowerCase();
+    if (!same) signRefuse(`${label} ${key} does not match the agreed swap`);
+  }
+}
+
+/* ---- Ethereum calldata decoding ----------------------------------- */
+const ETH_SELECTORS = {
+  "095ea7b3": "approve", // approve(address,uint256)
+  "ad4c2381": "lockNative", // lockNative(bytes32,address,uint256)
+  "ecac467d": "lockToken", // lockToken(bytes32,address,address,uint256,uint256)
+  "84cc9dfb": "claim", // claim(bytes32,bytes32)
+  "7249fbb6": "refund", // refund(bytes32) (HTLCv3 and Garden)
+  "97ffc7ae": "gardenInitiate", // initiate(address,uint256,uint256,bytes32)
+  "f7ff7207": "gardenRedeem", // redeem(bytes32,bytes)
+};
+function decodeEthCalldata(data) {
+  const s = normHex(data);
+  if (!s || s.length % 2 || /[^0-9a-f]/.test(s)) {
+    signRefuse("transaction data is not valid hex");
+  }
+  const name = ETH_SELECTORS[s.slice(0, 8)];
+  if (!name) signRefuse("unknown contract call; not signing it");
+  const words = [];
+  for (let i = 8; i < s.length; i += 64) words.push(s.slice(i, i + 64));
+  const need = { approve: 2, lockNative: 3, lockToken: 5, claim: 2,
+    refund: 1, gardenInitiate: 4, gardenRedeem: 5 }[name];
+  if (words.length !== need || words.some((w) => w.length !== 64)) {
+    signRefuse(`${name} call has the wrong shape`);
+  }
+  const addr = (w) => {
+    if (!/^0{24}[0-9a-f]{40}$/.test(w)) signRefuse("bad address in call");
+    return "0x" + w.slice(24);
+  };
+  const uint = (w) => BigInt("0x" + w);
+  if (name === "approve") {
+    return { name, spender: addr(words[0]), amount: uint(words[1]) };
+  }
+  if (name === "lockNative") {
+    return { name, hashlock: words[0], recipient: addr(words[1]),
+      timeout: uint(words[2]) };
+  }
+  if (name === "lockToken") {
+    return { name, hashlock: words[0], recipient: addr(words[1]),
+      token: addr(words[2]), amount: uint(words[3]),
+      timeout: uint(words[4]) };
+  }
+  if (name === "claim") {
+    return { name, hashlock: words[0], secret: words[1] };
+  }
+  if (name === "refund") return { name, hashlock: words[0] };
+  if (name === "gardenInitiate") {
+    return { name, recipient: addr(words[0]),
+      timelockBlocks: uint(words[1]), amount: uint(words[2]),
+      hashlock: words[3] };
+  }
+  // gardenRedeem: redeem(bytes32 orderId, bytes secret); the dynamic
+  // bytes must be exactly the 32-byte secret at the standard offset.
+  if (uint(words[1]) !== 64n || uint(words[2]) !== 32n) {
+    signRefuse("redeem call has the wrong shape");
+  }
+  return { name, orderId: words[0], secret: words[3] };
+}
+
+async function gardenOrderId(chainId, hashEth, garden) {
+  const word = (hex) => {
+    const b = hexToBytesLocal(hex);
+    const out = new Uint8Array(32);
+    out.set(b, 32 - b.length);
+    return out;
+  };
+  const enc = concatBytes(
+    word(BigInt(chainId).toString(16).padStart(64, "0")),
+    hexToBytesLocal(hashEth),
+    word(normHex(garden.initiator)),
+    word(normHex(garden.redeemer)),
+    word(BigInt(garden.timelock_blocks).toString(16).padStart(64, "0")),
+    word(BigInt(garden.amount).toString(16).padStart(64, "0")),
+    word(normHex(garden.htlc)));
+  return sha256Hex(enc);
+}
+
+async function checkGardenTerms(view, req, garden, want) {
+  if (!garden) return false;
+  const terms = req.terms || view;
+  if (!addrEq(garden.initiator, want.initiator)
+      || !addrEq(garden.redeemer, want.redeemer)
+      || !bigEq(garden.amount, terms.amount_eth_wei)
+      || !addrEq(garden.htlc, want.htlc)
+      || !addrEq(garden.token, terms.eth_token)) {
+    signRefuse("Garden order terms do not match the agreed swap");
+  }
+  const blocks = Number(garden.timelock_blocks);
+  const t1 = Number((state.status && state.status.t1_seconds) || 7200);
+  if (!Number.isInteger(blocks) || blocks < 1
+      || blocks > Math.ceil(t1 / 12) + 60) {
+    signRefuse("Garden timelock is outside the agreed window");
+  }
+  const orderId = await gardenOrderId(req.chain_id, terms.hash_eth, garden);
+  if (!hexEq(orderId, garden.order_id)) {
+    signRefuse("Garden order id does not match its terms");
+  }
+  return true;
+}
+
+async function verifyEthTxRequest(view, req, stored) {
+  const terms = req.terms || view;
+  checkTermsAgainstView(view, req.terms, "server terms");
+  const st = state.status;
+  if (!st || !st.eth || req.chain_id == null
+      || Number(req.chain_id) !== Number(st.eth.chain_id)) {
+    signRefuse("transaction chain does not match this network");
+  }
+  const asset = (st.eth_assets || [])
+    .find((a) => a.symbol === view.eth_asset);
+  const htlc = (asset && asset.htlc) || st.eth.htlc;
+  if (!isEthAddr(htlc)) signRefuse("HTLC contract is not configured");
+  if (!addrEq(req.to, htlc)) {
+    signRefuse("transaction target is not the swap HTLC contract");
+  }
+  const call = decodeEthCalldata(req.data);
+  const value = BigInt(req.value || 0);
+  const amount = BigInt(terms.amount_eth_wei);
+  const native = !isEthAddr(terms.eth_token)
+    || /^0x0{40}$/.test(String(terms.eth_token).toLowerCase());
+  const approvals = req.approvals || [];
+  if (!Array.isArray(approvals)) signRefuse("bad approval list");
+  // A bloated gas limit is a quiet drain on a local wallet signature.
+  if (req.gas_limit != null && BigInt(req.gas_limit) > 1000000n) {
+    signRefuse("gas limit is unreasonably large");
+  }
+  const summary = [`${req.kind}: ${view.amount_eth} `
+    + `${view.eth_asset_label || view.eth_asset} via HTLC ${htlc}`];
+
+  if (req.kind === "lock_eth") {
+    if (view.direction !== "eth_to_qsc") signRefuse("wrong swap direction");
+    if (call.name === "lockNative") {
+      if (!native || value !== amount) signRefuse("lock value mismatch");
+      if (!addrEq(call.recipient, terms.maker_eth)) {
+        signRefuse("lock recipient is not the maker");
+      }
+      if (!hexEq(call.hashlock, terms.hash_eth)) {
+        signRefuse("lock hashlock mismatch");
+      }
+      if (!bigEq(call.timeout, terms.eth_timeout)) {
+        signRefuse("lock timeout mismatch");
+      }
+      if (approvals.length) signRefuse("unexpected token approval");
+    } else if (call.name === "lockToken") {
+      if (native || value !== 0n) signRefuse("lock value mismatch");
+      if (!addrEq(call.recipient, terms.maker_eth)) {
+        signRefuse("lock recipient is not the maker");
+      }
+      if (!addrEq(call.token, terms.eth_token)) {
+        signRefuse("lock token mismatch");
+      }
+      if (call.amount !== amount) signRefuse("lock amount mismatch");
+      if (!hexEq(call.hashlock, terms.hash_eth)) {
+        signRefuse("lock hashlock mismatch");
+      }
+      if (!bigEq(call.timeout, terms.eth_timeout)) {
+        signRefuse("lock timeout mismatch");
+      }
+    } else if (call.name === "gardenInitiate") {
+      if (native || value !== 0n) signRefuse("lock value mismatch");
+      if (!addrEq(call.recipient, terms.maker_eth)) {
+        signRefuse("lock recipient is not the maker");
+      }
+      if (call.amount !== amount) signRefuse("lock amount mismatch");
+      if (!hexEq(call.hashlock, terms.hash_eth)) {
+        signRefuse("lock hashlock mismatch");
+      }
+      const t1 = Number(st.t1_seconds || 7200);
+      if (call.timelockBlocks < 1n
+          || call.timelockBlocks > BigInt(Math.ceil(t1 / 12) + 60)) {
+        signRefuse("lock timelock is outside the agreed window");
+      }
+      if (req.garden) {
+        await checkGardenTerms(view, req, req.garden, {
+          initiator: terms.taker_eth, redeemer: terms.maker_eth, htlc });
+        if (!bigEq(req.garden.timelock_blocks, call.timelockBlocks)) {
+          signRefuse("Garden timelock mismatch");
+        }
+      }
+    } else {
+      signRefuse(`unexpected ${call.name} call for a lock`);
+    }
+    // Approvals: exact-amount only, to this HTLC, on this token.
+    // The only shapes are [], [amount], or the USDT reset [0, amount].
+    const amounts = approvals.map((ap) => {
+      if (Number(ap.chain_id) !== Number(st.eth.chain_id)
+          || !addrEq(ap.to, terms.eth_token)
+          || BigInt(ap.value || 0) !== 0n
+          || (ap.gas_limit != null && BigInt(ap.gas_limit) > 300000n)) {
+        signRefuse("approval target/chain mismatch");
+      }
+      const decoded = decodeEthCalldata(ap.data);
+      if (decoded.name !== "approve"
+          || !addrEq(decoded.spender, htlc)) {
+        signRefuse("approval spender is not the swap HTLC contract");
+      }
+      return decoded.amount;
+    });
+    const shapeOk = amounts.length === 0
+      || (amounts.length === 1 && amounts[0] === amount)
+      || (amounts.length === 2 && amounts[0] === 0n
+        && amounts[1] === amount);
+    if (!shapeOk) {
+      signRefuse("approval amount is not the exact lock amount");
+    }
+    if (amounts.length) {
+      summary.push(`approve ${amount} units to HTLC ${htlc}`);
+    }
+    summary.push(`lock recipient ${terms.maker_eth}`);
+    return { summary, needsConfirm: !stored };
+  }
+
+  if (approvals.length) signRefuse("unexpected token approval");
+  if (value !== 0n) signRefuse("settlement value must be zero");
+  const localSecret = getSwapSecret(view.id);
+  if (req.kind === "claim_eth") {
+    if (view.direction !== "qsc_to_eth") signRefuse("wrong swap direction");
+    if (call.name === "claim") {
+      if (!hexEq(call.hashlock, terms.hash_eth)) {
+        signRefuse("claim hashlock mismatch");
+      }
+    } else if (call.name === "gardenRedeem") {
+      const verified = await checkGardenTerms(view, req, req.garden, {
+        initiator: terms.maker_eth, redeemer: terms.taker_eth, htlc });
+      if (!verified) {
+        // Order id cannot be tied to recipient/amount without the
+        // Garden terms: manual confirmation only, never automatic.
+        return { summary, needsConfirm: true, unverified: true };
+      }
+      if (!hexEq(call.orderId, req.garden.order_id)) {
+        signRefuse("claim order id mismatch");
+      }
+    } else {
+      signRefuse(`unexpected ${call.name} call for a claim`);
+    }
+    if (localSecret && !hexEq(call.secret, localSecret)) {
+      signRefuse("claim secret does not match this browser's secret");
+    }
+    const digest = await sha256Hex(hexToBytesLocal(call.secret));
+    if (!hexEq(digest, terms.hash_eth)) {
+      signRefuse("claim secret does not match the hashlock");
+    }
+    summary.push(`claim to ${terms.taker_eth}`);
+    return { summary, needsConfirm: !stored };
+  }
+  if (req.kind === "refund_eth") {
+    if (view.direction !== "eth_to_qsc") signRefuse("wrong swap direction");
+    if (call.name !== "refund") {
+      signRefuse(`unexpected ${call.name} call for a refund`);
+    }
+    if (!hexEq(call.hashlock, terms.hash_eth)) {
+      // Garden refund names the order id, not the hashlock.
+      const verified = await checkGardenTerms(view, req, req.garden, {
+        initiator: terms.taker_eth, redeemer: terms.maker_eth, htlc });
+      if (!verified || !hexEq(call.hashlock, req.garden.order_id)) {
+        signRefuse("refund does not name this swap's lock");
+      }
+    }
+    summary.push(`refund to ${terms.taker_eth}`);
+    return { summary, needsConfirm: !stored };
+  }
+  signRefuse(`unknown transaction kind ${req.kind}`);
+  return null;
+}
+
+/* ---- QSC protobuf transaction decoding ---------------------------- */
+function b64ToBytes(text) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    + "abcdefghijklmnopqrstuvwxyz0123456789+/";
+  const s = String(text || "").replace(/\s+/g, "");
+  if (!s || s.length % 4 || /[^A-Za-z0-9+/=]/.test(s)) {
+    signRefuse("QSC transaction is not valid base64");
+  }
+  const out = [];
+  for (let i = 0; i < s.length; i += 4) {
+    const vals = [...s.slice(i, i + 4)]
+      .map((c) => (c === "=" ? 0 : alphabet.indexOf(c)));
+    if (vals.some((v) => v < 0)) signRefuse("bad base64 transaction");
+    out.push((vals[0] << 2) | (vals[1] >> 4));
+    if (s[i + 2] !== "=") out.push(((vals[1] & 0xf) << 4) | (vals[2] >> 2));
+    if (s[i + 3] !== "=") out.push(((vals[2] & 0x3) << 6) | vals[3]);
+  }
+  return new Uint8Array(out);
+}
+function parseProto(bytes) {
+  const fields = new Map();
+  let pos = 0;
+  const varint = () => {
+    let value = 0n;
+    let shift = 0n;
+    for (let n = 0; n < 10; n += 1) {
+      if (pos >= bytes.length) signRefuse("truncated QSC transaction");
+      const byte = bytes[pos];
+      pos += 1;
+      value |= BigInt(byte & 0x7f) << shift;
+      if (!(byte & 0x80)) return value;
+      shift += 7n;
+    }
+    signRefuse("bad varint in QSC transaction");
+    return 0n;
+  };
+  while (pos < bytes.length) {
+    const tag = varint();
+    const num = Number(tag >> 3n);
+    const wire = Number(tag & 7n);
+    if (!num) signRefuse("bad field in QSC transaction");
+    let entry;
+    if (wire === 0) {
+      entry = { wire, value: varint() };
+    } else if (wire === 2) {
+      const len = Number(varint());
+      if (len < 0 || pos + len > bytes.length) {
+        signRefuse("truncated QSC transaction");
+      }
+      entry = { wire, bytes: bytes.slice(pos, pos + len) };
+      pos += len;
+    } else {
+      signRefuse("unsupported field encoding in QSC transaction");
+    }
+    if (!fields.has(num)) fields.set(num, []);
+    fields.get(num).push(entry);
+  }
+  return fields;
+}
+function protoOne(fields, num, wire, required = true) {
+  const list = fields.get(num) || [];
+  if (list.length > 1) signRefuse("duplicate field in QSC transaction");
+  if (!list.length) {
+    if (required) signRefuse("missing field in QSC transaction");
+    return null;
+  }
+  if (list[0].wire !== wire) signRefuse("bad field type in QSC transaction");
+  return list[0];
+}
+function protoOnly(fields, allowed) {
+  for (const num of fields.keys()) {
+    if (!allowed.includes(num)) {
+      signRefuse("unknown field in QSC transaction; not signing it");
+    }
+  }
+}
+function decodeQscRecord(bytes) {
+  const f = parseProto(bytes);
+  protoOnly(f, [1, 2, 3, 4, 5, 6, 7, 8]);
+  return {
+    raw: bytes,
+    timelock: bytesToHexLocal(protoOne(f, 1, 2).bytes),
+    sender: bytesToHexLocal(protoOne(f, 2, 2).bytes),
+    beneficiary: bytesToHexLocal(protoOne(f, 3, 2).bytes),
+    escrow: bytesToHexLocal(protoOne(f, 4, 2).bytes),
+    amount: protoOne(f, 5, 0).value,
+    unlock: protoOne(f, 6, 0).value,
+    refund: protoOne(f, 7, 0).value,
+    secretHash: bytesToHexLocal(protoOne(f, 8, 2).bytes),
+  };
+}
+const QSC_SCHEME_ID = { slh_dsa_sha2_256s: 2, ml_dsa_44: 3,
+  ml_dsa_65: 4, ml_dsa_87: 5 };
+async function qscHashForVersion(bytes, version) {
+  return version >= 2 ? keccak512Hex(bytes) : sha256Hex(bytes);
+}
+async function verifyQscTxRequest(view, req, stored) {
+  const terms = req.terms || view;
+  checkTermsAgainstView(view, req.terms, "server terms");
+  const wal = (typeof QSC_WALLET !== "undefined" && QSC_WALLET.wal) || {};
+  if (!wal.pk) signRefuse("QSC wallet is not unlocked");
+  if (!req.tx || !req.hash || !req.chain_id) {
+    signRefuse("QSC request is missing the transaction or chain id");
+  }
+  const f = parseProto(b64ToBytes(req.tx));
+  protoOnly(f, [1, 2, 3, 4, 5, 6, 29, 30, 31, 32, 33]);
+  const master = protoOne(f, 1, 2, false);
+  if (master && master.bytes.length) {
+    signRefuse("QSC transaction names a master address");
+  }
+  const fee = protoOne(f, 2, 0, false);
+  const feeValue = fee ? fee.value : 0n;
+  const pk = bytesToHexLocal(protoOne(f, 3, 2).bytes);
+  if (!hexEq(pk, wal.pk)) {
+    signRefuse("QSC transaction is not for this wallet's key");
+  }
+  const sig = protoOne(f, 4, 2, false);
+  if (sig && sig.bytes.length) signRefuse("QSC transaction is pre-signed");
+  const nonce = protoOne(f, 5, 0).value;
+  if (!bigEq(nonce, req.nonce)) signRefuse("QSC nonce mismatch");
+  if (!bigEq(feeValue, req.fee)) signRefuse("QSC fee mismatch");
+  const schemeField = protoOne(f, 32, 0, false);
+  const scheme = schemeField ? Number(schemeField.value) : 0;
+  if (scheme && scheme !== QSC_SCHEME_ID[wal.scheme]) {
+    signRefuse("QSC signature scheme mismatch");
+  }
+  const versionField = protoOne(f, 33, 0, false);
+  const version = versionField ? Number(versionField.value) : 0;
+  if (version !== 1 && version !== 2) {
+    signRefuse("unknown QSC transaction version");
+  }
+  // Fee sanity: a claim/refund/lock fee must never quietly drain the
+  // wallet. Bound by the node's base fee and tx size when known.
+  const baseFee = state.status && state.status.qsc
+    && state.status.qsc.base_fee;
+  const feeCap = baseFee != null && Number(baseFee) > 0
+    ? BigInt(Math.ceil(Number(baseFee) * Math.max(1, Number(req.size || 0)) * 3)) + 1000n
+    : 10000000000n; // 10 QSC
+  if (feeValue > feeCap || feeValue > BigInt(terms.amount_qsc_shor)) {
+    signRefuse("QSC fee is unreasonably large");
+  }
+  const types = [29, 30, 31].filter((n) => f.has(n));
+  if (types.length !== 1) signRefuse("QSC transaction type is ambiguous");
+  const typeNum = types[0];
+  const body = parseProto(protoOne(f, typeNum, 2).bytes);
+  const chainId = hexToBytesLocal(req.chain_id);
+  if (chainId.length < 32) signRefuse("QSC chain id is missing");
+  let payload;
+  let typeCode;
+  const summary = [`${req.kind}: ${view.amount_qsc} QSC, fee ${feeValue} shor`];
+  const checkRecord = (record, sender, beneficiary) => {
+    if (!hexEq(record.sender, sender)) signRefuse("QSC lock sender mismatch");
+    if (!hexEq(record.beneficiary, beneficiary)) {
+      signRefuse("QSC lock beneficiary mismatch");
+    }
+    if (record.amount !== BigInt(terms.amount_qsc_shor)) {
+      signRefuse("QSC lock amount mismatch");
+    }
+    if (!hexEq(record.secretHash, terms.hash_qsc)) {
+      signRefuse("QSC lock hashlock mismatch");
+    }
+    if (record.unlock >= record.refund) signRefuse("QSC lock window is invalid");
+    if (!record.escrow || record.escrow.length !== record.beneficiary.length
+        || hexEq(record.escrow, record.beneficiary)
+        || hexEq(record.escrow, record.sender)) {
+      signRefuse("QSC lock escrow is invalid");
+    }
+  };
+
+  if (req.kind === "lock_qsc") {
+    if (view.direction !== "qsc_to_eth" || typeNum !== 29) {
+      signRefuse("QSC transaction is not the agreed lock");
+    }
+    protoOnly(body, [1, 2, 3, 4, 5]);
+    const beneficiary = bytesToHexLocal(protoOne(body, 1, 2).bytes);
+    const amount = protoOne(body, 2, 0).value;
+    const unlock = protoOne(body, 3, 0).value;
+    const refund = protoOne(body, 4, 0).value;
+    const secretHash = bytesToHexLocal(protoOne(body, 5, 2).bytes);
+    if (!hexEq(beneficiary, terms.maker_qsc)) {
+      signRefuse("QSC lock beneficiary is not the maker");
+    }
+    if (amount !== BigInt(terms.amount_qsc_shor)) {
+      signRefuse("QSC lock amount mismatch");
+    }
+    if (!hexEq(secretHash, terms.hash_qsc)) {
+      signRefuse("QSC lock hashlock mismatch");
+    }
+    if (!bigEq(unlock, terms.qsc_unlock_height)
+        || !bigEq(refund, terms.qsc_refund_height)
+        || unlock >= refund) {
+      signRefuse("QSC lock heights mismatch");
+    }
+    typeCode = 21;
+    payload = concatBytes(asciiBytes("QSC-CREATE-TIMELOCK-V1"), chainId,
+      hexToBytesLocal(beneficiary), uint64be(amount), uint64be(unlock),
+      uint64be(refund), hexToBytesLocal(secretHash), uint64be(feeValue));
+    summary.push(`lock beneficiary ${beneficiary}`);
+  } else if (req.kind === "claim_qsc") {
+    if (view.direction !== "eth_to_qsc" || typeNum !== 30) {
+      signRefuse("QSC transaction is not the agreed claim");
+    }
+    protoOnly(body, [1, 2, 3]);
+    const timelock = bytesToHexLocal(protoOne(body, 1, 2).bytes);
+    const secret = protoOne(body, 2, 2).bytes;
+    const record = decodeQscRecord(protoOne(body, 3, 2).bytes);
+    checkRecord(record, terms.maker_qsc, terms.taker_qsc);
+    if (!hexEq(timelock, record.timelock)) {
+      signRefuse("QSC claim lock id mismatch");
+    }
+    if (!bigEq(record.unlock, terms.qsc_unlock_height)
+        || !bigEq(record.refund, terms.qsc_refund_height)) {
+      signRefuse("QSC claim window mismatch");
+    }
+    if (stored && stored.qsc_unlock_height != null) {
+      // The maker may move the window forward, never back or shorter
+      // than half the agreed window (mirrors the server check).
+      const agreed = BigInt(stored.qsc_refund_height)
+        - BigInt(stored.qsc_unlock_height);
+      if (record.unlock < BigInt(stored.qsc_unlock_height)
+          || record.refund < BigInt(stored.qsc_refund_height)
+          || record.refund - record.unlock
+            < (agreed / 2n > 1n ? agreed / 2n : 1n)) {
+        signRefuse("QSC claim window moved against the agreed terms");
+      }
+    }
+    const localSecret = getSwapSecret(view.id);
+    if (localSecret && !hexEq(bytesToHexLocal(secret), localSecret)) {
+      signRefuse("QSC claim secret does not match this browser's secret");
+    }
+    const digest = normHex(terms.hash_qsc).length === 128
+      ? keccak512Hex(secret) : await sha256Hex(secret);
+    if (!hexEq(digest, terms.hash_qsc)) {
+      signRefuse("QSC claim secret does not match the hashlock");
+    }
+    typeCode = 22;
+    payload = concatBytes(asciiBytes("QSC-CLAIM-TIMELOCK-V1"), chainId,
+      hexToBytesLocal(timelock), secret, record.raw, uint64be(feeValue));
+    summary.push(`claim beneficiary ${record.beneficiary}`);
+  } else if (req.kind === "refund_qsc") {
+    if (view.direction !== "qsc_to_eth" || typeNum !== 31) {
+      signRefuse("QSC transaction is not the agreed refund");
+    }
+    protoOnly(body, [1, 2]);
+    const timelock = bytesToHexLocal(protoOne(body, 1, 2).bytes);
+    const record = decodeQscRecord(protoOne(body, 2, 2).bytes);
+    checkRecord(record, terms.taker_qsc, terms.maker_qsc);
+    if (!hexEq(timelock, record.timelock)) {
+      signRefuse("QSC refund lock id mismatch");
+    }
+    if (!bigEq(record.unlock, terms.qsc_unlock_height)
+        || !bigEq(record.refund, terms.qsc_refund_height)) {
+      signRefuse("QSC refund window mismatch");
+    }
+    typeCode = 23;
+    payload = concatBytes(asciiBytes("QSC-REFUND-TIMELOCK-V1"), chainId,
+      hexToBytesLocal(timelock), record.raw, uint64be(feeValue));
+    summary.push(`refund sender ${record.sender}`);
+  } else {
+    signRefuse(`unknown transaction kind ${req.kind}`);
+  }
+
+  // The decoded transaction must be exactly what the hash commits
+  // to; otherwise a benign-looking tx could hide a malicious hash.
+  const payloadHash = hexToBytesLocal(
+    await qscHashForVersion(payload, version));
+  const signable = concatBytes(asciiBytes("QSC-TX-V2"), chainId,
+    new Uint8Array([typeCode]), uint32be(version), uint64be(nonce),
+    payloadHash, scheme ? uint32be(scheme) : new Uint8Array(0));
+  const digest = await qscHashForVersion(signable, version);
+  if (!hexEq(digest, req.hash)) {
+    signRefuse("QSC signing hash does not match the decoded transaction");
+  }
+  return { summary, needsConfirm: !stored };
+}
+
+async function verifyTxRequest(view, req, opts = {}) {
+  if (!view || !req || !req.kind) signRefuse("missing transaction request");
+  const stored = opts.expected || getSwapTerms(view.id);
+  if (stored) checkTermsAgainstView(view, stored, "stored terms");
+  const check = String(req.kind).endsWith("_qsc")
+    ? await verifyQscTxRequest(view, req, stored)
+    : await verifyEthTxRequest(view, req, stored);
+  if (opts.auto && check.needsConfirm) {
+    signRefuse("terms cannot be verified automatically; "
+      + "use the button and confirm the decoded terms");
+  }
+  return check;
+}
+
 async function sendEthTx(req, wait = false) {
   if (!ethWalletActive()) throw new Error(t("Unlock the browser ETH wallet first."));
   let tx;
@@ -895,7 +1581,21 @@ async function submitTxRetry(view, body) {
   }
 }
 
-async function completeTxRequest(view, req) {
+async function completeTxRequest(view, req, opts = {}) {
+  // H8: decode and verify the exact transaction against the agreed
+  // terms before any wallet sees it. Without locally stored terms a
+  // manual action must explicitly confirm the decoded terms; an
+  // automatic action never signs unverified terms.
+  const check = await verifyTxRequest(view, req, opts);
+  if (check.needsConfirm) {
+    const text = t("This browser has no stored terms for this swap. "
+      + "Sign only if these decoded terms are the swap you agreed:")
+      + "\n\n" + check.summary.join("\n");
+    if (typeof window === "undefined" || !window.confirm
+        || !window.confirm(text)) {
+      throw new Error(t("Transaction not confirmed."));
+    }
+  }
   let out;
   let body;
   if (String(req.kind || "").endsWith("_qsc")) {
@@ -937,8 +1637,17 @@ async function completeTxRequest(view, req) {
 }
 
 /* ---- tabs ---------------------------------------------------------- */
+/* M15: when the operator pinned the maker desk to a separate admin
+   origin, this (public) origin must not offer it: the maker key
+   should only ever be unlocked on the admin origin. The server
+   enforces the same rule on settings/accept/settle. */
+function makerDeskAllowed() {
+  const desk = state.status && state.status.maker_desk;
+  return !(desk && desk.separate_origin && !desk.on_admin_origin);
+}
 function switchTab(tab) {
-  if (tab === "maker" && !(state.status && state.status.is_maker)) tab = "swap";
+  if (tab === "maker" && !(state.status && state.status.is_maker
+      && makerDeskAllowed())) tab = "swap";
   state.tab = tab;
   $$(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${tab}`));
@@ -955,10 +1664,11 @@ function renderStatus() {
   renderNetBadge();
   renderSwapForm();
   const maker = !!(state.status && state.status.is_maker);
+  const desk = maker && makerDeskAllowed();
   const makerTab = document.querySelector('.tab[data-tab="maker"]');
-  if (makerTab) makerTab.hidden = !maker;
-  if (!maker && state.tab === "maker") switchTab("swap");
-  if (maker) renderMaker();
+  if (makerTab) makerTab.hidden = !desk;
+  if (!desk && state.tab === "maker") switchTab("swap");
+  if (desk) renderMaker();
 }
 
 function renderNetBadge() {
@@ -1167,20 +1877,47 @@ function renderTakerAddrs() {
 }
 
 /* Browser taker swap secrets: made here and kept in this browser until the
-   claim, so the server never sees the secret before the claim. */
+   claim, so the server never sees the secret before the claim. They must
+   survive a tab close (claim/refund recovery), so they stay in
+   localStorage -- unlike the session token and unlocked key, which are
+   sessionStorage-only and cleared on logout. Hardening (H9): entries
+   carry a timestamp and are pruned after 7 days (swap timeouts are
+   hours), and terminal swaps drop theirs (dropSwapSecret). Logout does
+   NOT clear swap secrets: that would strand an open swap's claim.
+   Legacy plain-string entries are still read, for recovery. */
 const SECRET_KEY = "qswap.secrets.v1";
+const SECRET_TTL_MS = 7 * 24 * 3600 * 1000;
 function loadSecrets() {
-  try { return JSON.parse(localStorage.getItem(SECRET_KEY) || "{}") || {}; }
+  let all;
+  try { all = JSON.parse(localStorage.getItem(SECRET_KEY) || "{}") || {}; }
   catch (e) { return {}; }
+  const now = Date.now();
+  let pruned = false;
+  for (const [id, entry] of Object.entries(all)) {
+    if (entry && typeof entry === "object"
+        && now - Number(entry.at || 0) > SECRET_TTL_MS) {
+      delete all[id];
+      pruned = true;
+    }
+  }
+  if (pruned) {
+    try { localStorage.setItem(SECRET_KEY, JSON.stringify(all)); }
+    catch (e) { /* ignore */ }
+  }
+  return all;
 }
 function saveSwapSecret(id, secret) {
   try {
     const all = loadSecrets();
-    all[id] = secret;
+    all[id] = { secret, at: Date.now() };
     localStorage.setItem(SECRET_KEY, JSON.stringify(all));
   } catch (e) { /* storage is blocked */ }
 }
-function getSwapSecret(id) { return loadSecrets()[id] || ""; }
+function getSwapSecret(id) {
+  const entry = loadSecrets()[id];
+  if (!entry) return "";
+  return typeof entry === "string" ? entry : (entry.secret || "");
+}
 function dropSwapSecret(id) {
   try {
     const all = loadSecrets();
@@ -1189,6 +1926,55 @@ function dropSwapSecret(id) {
       localStorage.setItem(SECRET_KEY, JSON.stringify(all));
     }
   } catch (e) { /* ignore */ }
+}
+
+/* The terms on screen when the user presses Start: amounts from the
+   displayed quote (same floor rules as the server), parties and
+   contracts from status, hashlocks generated in this browser. The
+   created swap and its lock transaction must match these exactly
+   before anything is signed (H8). */
+function parseScaledDecimal(text, scale) {
+  const s = String(text == null ? "" : text).trim();
+  const m = /^(\d+)(?:\.(\d+))?$/.exec(s);
+  if (!m) return null;
+  const frac = (m[2] || "").slice(0, scale).padEnd(scale, "0");
+  return BigInt(m[1]) * (10n ** BigInt(scale)) + BigInt(frac || "0");
+}
+function expectedSwapTerms(raw, hashes) {
+  try {
+    const asset = assetMeta();
+    const dec = Number(asset.decimals) || 6;
+    const st = state.status || {};
+    let ethWei;
+    let qscShor;
+    if (state.direction === "eth_to_qsc") {
+      ethWei = parseScaledDecimal(raw, dec);
+      const buy = parseScaledDecimal(
+        asset.buy_price != null ? asset.buy_price : "0.105", 18);
+      if (ethWei == null || !buy) return null;
+      qscShor = (ethWei * (10n ** 27n))
+        / ((10n ** BigInt(dec)) * buy);
+    } else {
+      qscShor = parseScaledDecimal(raw, 9);
+      const sell = parseScaledDecimal(
+        asset.sell_price != null ? asset.sell_price : "0.095", 18);
+      if (qscShor == null || !sell) return null;
+      ethWei = (qscShor * sell * (10n ** BigInt(dec))) / (10n ** 27n);
+    }
+    return {
+      direction: state.direction,
+      eth_asset: state.asset,
+      eth_token: asset.address,
+      amount_eth_wei: String(ethWei),
+      amount_qsc_shor: String(qscShor),
+      taker_eth: ethWalletActive() ? ethWal.address : null,
+      taker_qsc: st.user ? st.user.qsc_hex : null,
+      maker_eth: st.maker ? st.maker.eth : null,
+      maker_qsc: st.maker ? st.maker.qsc_hex : null,
+      hash_eth: hashes ? hashes.hash_eth : null,
+      hash_qsc: hashes ? hashes.hash_qsc : null,
+    };
+  } catch (e) { return null; }
 }
 
 async function startSwap() {
@@ -1217,8 +2003,40 @@ async function startSwap() {
       body.hash_eth = hashes.hash_eth;
       body.hash_qsc = hashes.hash_qsc;
     }
+    const expected = expectedSwapTerms(raw,
+      body.hash_eth ? { hash_eth: body.hash_eth, hash_qsc: body.hash_qsc }
+        : null);
     const view = await api("/api/swaps", { method: "POST", body });
     if (swapSecret) saveSwapSecret(view.id, swapSecret);
+    // H8: the created swap must be the one the user agreed. On a
+    // mismatch, cancel the unlocked order and sign nothing.
+    try {
+      if (expected) checkTermsAgainstView(view, expected, "created swap");
+    } catch (err) {
+      try {
+        await api(`/api/swaps/${view.id}/cancel`, { method: "POST" });
+      } catch (e2) { /* the order stays open without a lock */ }
+      throw err;
+    }
+    const agreedTerms = {
+      ...(expected || {}),
+      direction: view.direction, eth_asset: view.eth_asset,
+      eth_token: view.eth_token,
+      amount_eth_wei: view.amount_eth_wei,
+      amount_qsc_shor: view.amount_qsc_shor,
+      taker_eth: (expected && expected.taker_eth) || view.taker_eth,
+      taker_qsc: (expected && expected.taker_qsc) || view.taker_qsc,
+      maker_eth: (expected && expected.maker_eth) || view.maker_eth,
+      maker_qsc: (expected && expected.maker_qsc) || view.maker_qsc,
+      hash_eth: view.hash_eth, hash_qsc: view.hash_qsc,
+      qsc_unlock_height: view.qsc_unlock_height,
+      qsc_refund_height: view.qsc_refund_height,
+      eth_timeout: view.eth_timeout,
+    };
+    // Only terms verified against the on-screen quote are stored
+    // before signing; otherwise they are stored after the user
+    // confirms the decoded lock terms in completeTxRequest.
+    if (expected) saveSwapTerms(view.id, agreedTerms);
     state.activeId = view.id;
     state.active = view;
     $("#amountIn").value = "";
@@ -1227,7 +2045,9 @@ async function startSwap() {
       const isQsc = String(view.tx_request.kind || "").endsWith("_qsc");
       toast(isQsc ? t("Confirm the QSC lock in your browser wallet.") : t("Confirm the lock in your Ethereum wallet."), "ok");
       try {
-        await completeTxRequest(view, view.tx_request);
+        await completeTxRequest(view, view.tx_request,
+          { expected });
+        saveSwapTerms(view.id, agreedTerms);
         toast(isQsc ? t("QSC locked. The maker is next.") : t("Locked. The maker is next."), "ok");
       } catch (err) {
         if (!(err && err.txSent)) {
@@ -1238,6 +2058,7 @@ async function startSwap() {
         toast(err.message, "error");
       }
     } else {
+      saveSwapTerms(view.id, agreedTerms);
       toast(t("Swap started. Watch the steps on the right."), "ok");
     }
     renderActive();
@@ -1647,10 +2468,11 @@ function renderActive() {
         title="${esc(tr(refund.reason || ""))}"
         ${refund.available && !state.busy ? "" : "disabled"}>${refundLabel}</button>
     </div>
-    <div class="hint">${esc(claim.available
-      ? t("Claim starts automatically. Use the button only if it does not start.")
-      : refund.available
-        ? t("Refund starts automatically. Use the button only if it does not start.")
+    <div class="hint">${esc((claim.available || refund.available)
+      && getSwapTerms(v.id)
+      ? t("Claim starts automatically after the transaction is verified against your agreed terms.")
+      : (claim.available || refund.available)
+        ? t("Use the button and confirm the decoded transaction terms before signing.")
       : tr(claim.reason || ""))}</div>`;
 
   el.innerHTML = `
@@ -1685,14 +2507,19 @@ function renderActive() {
   if (refundBtn) refundBtn.onclick = () => doAction("refund");
 }
 
-/* Claim and refund start on their own as soon as the server says they are
-   available. The buttons stay as a retry after a wallet reject or error. */
+/* Claim and refund start on their own only when this browser holds
+   the terms the user agreed at creation, so the transaction can be
+   verified against them before signing (H8). Without stored terms
+   nothing auto-signs: the button shows the decoded terms for
+   explicit confirmation. Login-off local mode signs with the server
+   wallet, not the browser, and keeps the old behaviour. */
 function canAutoAction(v, action) {
   if (!v || !v.mine || !v.actions || !v.actions[action]
       || !v.actions[action].available || state.busy) return false;
   if (typeof document !== "undefined" && document.hidden) return false;
   const loggedIn = !!(state.status && state.status.user);
   if (!loggedIn) return true;
+  if (!getSwapTerms(v.id)) return false;
   // ETH -> QSC: claim is on QSC, refund is on Ethereum. QSC -> token is
   // the other way round.
   const isQsc = (v.direction === "eth_to_qsc") === (action === "claim");
@@ -1717,13 +2544,13 @@ function maybeAutoAction() {
     // One automatic try per swap and action. A wallet reject must not
     // open a wallet popup again on every poll.
     state.autoTried.add(key);
-    doAction(action);
+    doAction(action, { auto: true });
     return true;
   }
   return false;
 }
 
-async function doAction(action) {
+async function doAction(action, opts = {}) {
   const v = state.active;
   if (!v || state.busy) return;
   state.busy = true;
@@ -1740,7 +2567,7 @@ async function doAction(action) {
       const isQsc = String(out.tx_request.kind || "").endsWith("_qsc");
       toast(isQsc ? t("Confirm the QSC transaction in your browser wallet.")
         : t("Confirm the Ethereum transaction in your wallet."), "ok");
-      await completeTxRequest(out, out.tx_request);
+      await completeTxRequest(out, out.tx_request, opts);
       toast(action === "claim" ? t("Claim confirmed.") : t("Refund confirmed."), "ok");
     } else {
       toast(action === "claim" ? t("Claim submitted.") : t("Refund submitted."), "ok");
@@ -1920,6 +2747,7 @@ async function refreshSwaps() {
     if (v && (v.status === "complete" || v.status === "refunded"
         || v.status === "failed")) {
       dropSwapSecret(v.id);
+      dropSwapTerms(v.id);
     }
   }
   renderHistory();

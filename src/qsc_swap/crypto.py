@@ -33,20 +33,37 @@ def eth_hashlock(secret: bytes) -> bytes:
     return sha256_bytes(secret)
 
 
+# QSC timelock hash rule (node consensus, unchanged): SHA-256 below
+# the Keccak-512 fork height, Keccak-512 from the fork on. There is no
+# SHA-256 timelock activation: post-fork the QSC hashlock (Keccak-512)
+# never equals the Ethereum hashlock (SHA-256), so the hash link of a
+# browser-secret swap cannot be verified by the maker and the mainnet
+# trusted-hash-link guard in webapp.py stays in force at every height.
+
+
+def qsc_hash_rule(height: int, keccak512_height: int) -> str:
+    """Which hash a QSC lock prepared at ``height`` must carry."""
+    return "keccak512" if int(height) >= int(keccak512_height) else "sha256"
+
+
+def cfg_qsc_hash_rule(height: int, cfg) -> str:
+    """Hash rule at ``height`` for a network config."""
+    return qsc_hash_rule(height, int(cfg.qsc_keccak512_height))
+
+
 def qsc_secret_hash(secret: bytes, height: int | None = None,
                     keccak512_height: int = 0) -> bytes:
     """QSC timelock secret hash for a lock created at ``height``.
 
-    QSC uses SHA-256 below its Keccak-512 fork height and Keccak-512 at or
-    above it. Pass ``height=None`` only for a post-fork lock.
+    See qsc_hash_rule for the height regimes. Pass ``height=None``
+    only for a post-fork Keccak-512 lock (e.g. checking a revealed
+    secret against a stored hash, where callers also accept SHA-256).
     """
-    if height is None or int(height) >= int(keccak512_height):
+    if height is None:
         return keccak512_bytes(secret)
-    return sha256_bytes(secret)
-
-
-def qsc_hash_rule(height: int, keccak512_height: int) -> str:
-    return "keccak512" if int(height) >= int(keccak512_height) else "sha256"
+    if qsc_hash_rule(height, keccak512_height) == "sha256":
+        return sha256_bytes(secret)
+    return keccak512_bytes(secret)
 
 
 def blocks_for_seconds(seconds: int, block_interval: int, margin_blocks: int = 0) -> int:
@@ -98,11 +115,38 @@ def _qsc_unlock_height(qsc_height: int, cfg, t2_seconds: int) -> int:
 def hash_link_rule(height: int, keccak512_height: int) -> str:
     """How two hashlocks can be linked at the QSC lock height.
 
-    Before the Keccak-512 fork both chains use SHA-256, so equal hashes prove
-    one secret. After the fork QSC uses Keccak-512 and Ethereum uses SHA-256;
-    the responder cannot check the link without the secret.
+    ``"sha256"`` (before the Keccak-512 fork) means both chains use
+    SHA-256, so equal 32-byte hashes prove one secret and the link is
+    verifiable. ``"keccak512"`` (from the fork on, at every later
+    height) means QSC uses Keccak-512 while Ethereum uses SHA-256;
+    the responder cannot check the link without the secret and must
+    not accept it untrusted.
     """
     return qsc_hash_rule(height, keccak512_height)
+
+
+def check_timelock_caps(cfg, t1_seconds: int, t2_seconds: int) -> None:
+    """Reject excessive timelocks (M7 griefing cap).
+
+    Caps come from cfg.max_t1_seconds/max_t2_seconds when set; a cfg
+    without them (hand-built in tests/tools) still gets an absolute
+    ceiling so no caller can plan a week-long option by accident.
+    """
+    t1, t2 = int(t1_seconds), int(t2_seconds)
+    if t1 <= 0 or t2 <= 0:
+        raise ValueError("timelock durations must be positive")
+    if t1 < 2 * t2:
+        raise ValueError("T1 must be at least 2 * T2")
+    max_t1 = int(getattr(cfg, "max_t1_seconds", 0) or 0) or 86_400
+    max_t2 = int(getattr(cfg, "max_t2_seconds", 0) or 0) or 43_200
+    if t1 > max_t1:
+        raise ValueError(
+            f"T1 timelock {t1}s exceeds the cap {max_t1}s; "
+            "refusing an excessive timelock")
+    if t2 > max_t2:
+        raise ValueError(
+            f"T2 timelock {t2}s exceeds the cap {max_t2}s; "
+            "refusing an excessive timelock")
 
 
 def plan_timeouts_eth_to_qsc(now_unix: int, qsc_height: int, cfg,
@@ -111,8 +155,7 @@ def plan_timeouts_eth_to_qsc(now_unix: int, qsc_height: int, cfg,
     """User locks ETH first (T1); maker locks QSC second (T2)."""
     t2 = int(t2_seconds or cfg.t2_seconds)
     t1 = int(t1_seconds or cfg.t1_seconds)
-    if t1 < 2 * t2:
-        raise ValueError("T1 must be at least 2 * T2")
+    check_timelock_caps(cfg, t1, t2)
     unlock = _qsc_unlock_height(qsc_height, cfg, t2)
     blocks = blocks_for_seconds(t2, cfg.qsc_block_interval,
                                 cfg.qsc_confirm_margin_blocks)
@@ -222,8 +265,7 @@ def plan_timeouts_qsc_to_eth(now_unix: int, qsc_height: int, cfg,
     """User locks QSC first (T1); maker locks ETH second (T2)."""
     t2 = int(t2_seconds or cfg.t2_seconds)
     t1 = int(t1_seconds or cfg.t1_seconds)
-    if t1 < 2 * t2:
-        raise ValueError("T1 must be at least 2 * T2")
+    check_timelock_caps(cfg, t1, t2)
     unlock = _qsc_unlock_height(qsc_height, cfg, t2)
     # One extra minute of blocks: the taker signs the QSC lock after the
     # order is built and the maker needs a worker cycle to accept it. Without
