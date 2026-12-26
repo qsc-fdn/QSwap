@@ -173,11 +173,9 @@ def cmd_maker_eth(args):
 def _check_cli_hash_link(hash_eth_hex, hash_qsc_hex) -> None:
     """Reject untrusted orders whose hashes cannot be linked.
 
-    Equal 32-byte hashes prove one secret (pre-fork, and again from
-    the QSC SHA-256 timelock activation). In the Keccak-512 regime a
-    CLI maker cannot prove the two hashes share one secret. Note the
-    engine additionally refuses a mismatched pair in the SHA-256
-    regime even with --trust-order-hashes.
+    Equal 32-byte hashes prove one secret (pre-fork orders only).
+    Post-fork a CLI maker cannot prove the two hashes share one
+    secret (QSC Keccak-512 vs ETH SHA-256 at every height).
     """
     try:
         he = bytes.fromhex(hash_eth_hex)
@@ -187,10 +185,8 @@ def _check_cli_hash_link(hash_eth_hex, hash_qsc_hex) -> None:
     if not (len(he) == 32 and len(hq) == 32 and he == hq):
         raise SystemExit(
             "cannot verify that the order hashlocks use one secret "
-            "(Keccak-512 regime: QSC Keccak-512 vs ETH SHA-256; "
-            "equal SHA-256 hashes are required from the QSC SHA-256 "
-            "timelock activation); pass --trust-order-hashes only "
-            "for a taker you trust, and only below that activation")
+            "(post-fork: QSC Keccak-512 vs ETH SHA-256); pass "
+            "--trust-order-hashes only for a taker you trust")
 
 
 def o_readable(record) -> dict:
@@ -326,8 +322,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--order-out", default=None)
     s.add_argument("--trust-order-hashes", action="store_true",
                    help="accept an order whose hashes cannot be linked "
-                   "(Keccak-512 regime only; refused for mismatched "
-                   "hashes once the SHA-256 timelock is active)")
+                   "(post-fork Keccak-512 regime; trusted takers only)")
     s.set_defaults(func=cmd_maker_eth)
 
     s = sub.add_parser("taker-qsc", parents=[g],
@@ -344,8 +339,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--order", required=True)
     s.add_argument("--trust-order-hashes", action="store_true",
                    help="accept an order whose hashes cannot be linked "
-                   "(Keccak-512 regime only; refused for mismatched "
-                   "hashes once the SHA-256 timelock is active)")
+                   "(post-fork Keccak-512 regime; trusted takers only)")
     s.set_defaults(func=cmd_maker_qsc)
 
     s = sub.add_parser("claim-eth", parents=[g])

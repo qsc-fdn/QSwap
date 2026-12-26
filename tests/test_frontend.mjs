@@ -1479,10 +1479,11 @@ test("browser key derivation and swap secret hashes match the QSC node", async (
   assert.equal(ok, true);
 });
 
-test("sha256 hash rule makes hash_qsc equal hash_eth (C1)", async () => {
+test("sha256 hash rule makes hash_qsc equal hash_eth (pre-fork)", async () => {
   // qsc_keys.js alone (no vendor bundles): when the server reports
-  // hash_rule "sha256" (SHA-256 timelock regime), the browser must
-  // send identical hashlocks so the maker can verify the link.
+  // hash_rule "sha256" (pre-Keccak-fork heights only), the browser
+  // sends identical hashlocks. Post-fork the server always reports
+  // "keccak512" and the mainnet guard applies.
   const ctx = vm.createContext({
     crypto: webcrypto, TextEncoder, TextDecoder, console,
   });

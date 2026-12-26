@@ -9,11 +9,10 @@ _validate_admin_password) or the app refuses to start.
 Production (mainnet) guards, all fail-closed:
 
 * Browser-secret swaps rely on a trusted hash link the maker cannot
-  verify (review C1) until the QSC SHA-256 timelock activation
-  (qsc_sha256_timelock_height, default 12000, plus qsc_confirmations
-  margin), from which hash_qsc == hash_eth and the link is verified
-  by equality. Below activation they are refused on mainnet unless
-  the operator explicitly sets QSC_SWAP_ALLOW_TRUSTED_HASH_LINK=1.
+  verify (review C1): post-fork QSC locks use Keccak-512 and Ethereum
+  uses SHA-256 at every height (no node consensus change), so they
+  are refused on mainnet unless the operator explicitly sets
+  QSC_SWAP_ALLOW_TRUSTED_HASH_LINK=1.
 * The app refuses to start on mainnet without a Secure session cookie
   (QSC_SWAP_COOKIE_SECURE=1, i.e. behind HTTPS; review H11).
 * Every response carries a strict Content-Security-Policy and the
@@ -47,9 +46,7 @@ from qsc.crypto.slhdsa import (scheme_from_public_key,
 
 from .config import NATIVE_TOKEN, load_config
 from .crypto import (
-    SHOR_PER_QSC, WEI_PER_ETH, cfg_qsc_hash_rule,
-    cfg_sha256_timelock_active, cfg_sha256_timelock_height,
-    qsc_to_shor)
+    SHOR_PER_QSC, WEI_PER_ETH, cfg_qsc_hash_rule, qsc_to_shor)
 from .eth_side import build_eth_htlc
 from .qsc_side import QscChain, generate_qsc_key, load_qsc_key, save_qsc_key
 from .state import SwapStore
@@ -359,18 +356,14 @@ class SwapApp:
                  devnet_dir=None, allow_trusted_hash_link=None):
         self.cfg = cfg
         # C1 guard: a browser taker supplies only the two hashlocks of
-        # its secret. In the Keccak-512 regime (post-fork, before the
-        # SHA-256 timelock activation + margin) the maker cannot
-        # verify they share one secret; accepting such a swap trusts
-        # the taker not to lock the two legs under different secrets
-        # and drain the maker. On mainnet that is refused unless the
-        # operator explicitly opted in with
+        # its secret. Post-fork the maker cannot verify they share one
+        # secret (QSC Keccak-512 vs ETH SHA-256, at every height);
+        # accepting such a swap trusts the taker not to lock the two
+        # legs under different secrets and drain the maker. On mainnet
+        # that is refused unless the operator explicitly opted in with
         # QSC_SWAP_ALLOW_TRUSTED_HASH_LINK=1 (trusted/capped takers
-        # only). Once the SHA-256 regime is active the hashlocks must
-        # be equal and are verified, so no opt-in is needed (and a
-        # mismatched pair is refused even with it). Sepolia/devnet
-        # are unaffected below activation. An explicit argument wins
-        # over the environment (tests use it).
+        # only). Sepolia/devnet are unaffected. An explicit argument
+        # wins over the environment (tests use it).
         self.production = _is_production_profile(cfg)
         self.allow_trusted_hash_link = (
             _trusted_hash_link_opt_in()
@@ -386,12 +379,9 @@ class SwapApp:
                 ALLOW_TRUSTED_HASH_LINK_ENV)
         elif self.production:
             log.warning(
-                "mainnet: browser-secret swaps are disabled until "
-                "the QSC SHA-256 timelock activation (height %s + %s "
-                "confirmations) makes the hash link verifiable; set "
+                "mainnet: browser-secret swaps are disabled: the "
+                "maker cannot verify the ETH/QSC hash link; set "
                 "%s=1 only for trusted, capped takers",
-                cfg_sha256_timelock_height(cfg),
-                getattr(cfg, "qsc_confirmations", 0),
                 ALLOW_TRUSTED_HASH_LINK_ENV)
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -436,43 +426,27 @@ class SwapApp:
         self.settings_path = self.state_dir / "settings.json"
         self.settings = self._load_settings(settings)
 
-    def _sha256_regime(self, height=None) -> bool:
-        """True when the verifiable SHA-256 hash-link regime is active.
-
-        Height is read at decision time (create/accept/status), with
-        the qsc_confirmations margin from crypto.cfg_qsc_hash_rule.
-        An unreadable height is not the regime: fail closed.
-        """
-        if height is None:
-            height = self._qsc_height()
-        return cfg_sha256_timelock_active(height, self.cfg)
-
     @property
     def browser_secret_swaps_enabled(self) -> bool:
-        """Whether browser-secret swaps may run right now.
+        """Whether browser-secret swaps may run.
 
-        Always on test nets; on mainnet only with the trusted-hash
-        opt-in, or once the SHA-256 regime makes the link verifiable
-        by equality (then no trust is involved).
+        Always on test nets; on mainnet only with the explicit
+        trusted-hash-link opt-in. No height makes the link verifiable.
         """
-        return (not self.production or self.allow_trusted_hash_link
-                or self._sha256_regime())
+        return not self.production or self.allow_trusted_hash_link
 
     def _check_trusted_hash_link_allowed(self, browser_secret: bool):
         """Fail closed on mainnet for unverifiable browser hashlocks.
 
         Server-generated secrets are exempt: the server made both
         hashes from one secret, so the link is real, not trusted.
-        In the SHA-256 regime browser secrets are exempt too: the
-        engine verifies hash_eth == hash_qsc before locking.
         """
         if browser_secret and not self.browser_secret_swaps_enabled:
             raise ApiError(
-                "browser-secret swaps are disabled on mainnet until "
-                "the QSC SHA-256 timelock activation: the maker "
-                "cannot verify that the ETH and QSC hashlocks share "
-                "one secret, so accepting could drain the maker. "
-                "The operator can set "
+                "browser-secret swaps are disabled on mainnet: the "
+                "maker cannot verify that the ETH and QSC hashlocks "
+                "share one secret, so accepting could drain the "
+                "maker. The operator can set "
                 f"{ALLOW_TRUSTED_HASH_LINK_ENV}=1 only for trusted, "
                 "capped takers.", 403)
 
@@ -800,9 +774,8 @@ class SwapApp:
             out = {
                 "network": self.cfg.name,
                 "devnet": self.devnet_dir is not None,
-                "browser_secret_swaps_enabled": (
-                    not self.production or self.allow_trusted_hash_link
-                    or self._sha256_regime(height)),
+                "browser_secret_swaps_enabled":
+                    self.browser_secret_swaps_enabled,
                 "settings": dict(self.settings),
                 "quote": self.quote(),
                 "eth_assets": self._eth_assets(),
@@ -828,15 +801,11 @@ class SwapApp:
             if height is not None:
                 out["qsc"]["height"] = height
                 # The browser derives hash_qsc from this rule
-                # (web/qsc_keys.js secretHashes): "sha256" in the
-                # verifiable regime, so hash_qsc == hash_eth. The
-                # server re-verifies the pair regardless.
+                # (web/qsc_keys.js secretHashes): SHA-256 pre-fork,
+                # Keccak-512 from the fork on at every later height.
                 out["qsc"]["hash_rule"] = cfg_qsc_hash_rule(
                     height, self.cfg)
-                out["qsc"]["sha256_timelock_height"] = \
-                    cfg_sha256_timelock_height(self.cfg)
-                out["qsc"]["hash_link_verifiable"] = \
-                    self._sha256_regime(height)
+                out["qsc"]["hash_link_verifiable"] = False
             else:
                 out["errors"].append("QSC node is not reachable")
             try:
@@ -1207,9 +1176,9 @@ class SwapApp:
         # stored server-side only when the taker later claims, which
         # is after the maker has locked. Server-generated orders
         # carry secret_hex from creation and are genuinely linked.
-        # trusted_hash_link=True below is safe in the SHA-256 regime:
-        # the engine verifies hash_eth == hash_qsc there and refuses
-        # a mismatched pair even with the flag set.
+        # trusted_hash_link=True below is only reached when the guard
+        # above allowed it (test net, explicit mainnet opt-in, or a
+        # server-generated secret).
         self._check_trusted_hash_link_allowed(
             browser_secret=not getattr(t, "secret_hex", ""))
         symbol, label, _dec = self._rec_asset(t)
@@ -1369,11 +1338,8 @@ class SwapApp:
         h_qsc = str(body.get("hash_qsc") or "").strip().lower().removeprefix("0x")
         if h_eth or h_qsc:
             # Hash rule at prepare height: SHA-256 (32 bytes) below
-            # the Keccak-512 fork and again from the SHA-256 timelock
-            # activation + margin; Keccak-512 (64 bytes) between.
-            # ETH always uses SHA-256. Server-authoritative: in the
-            # SHA-256 regime the pair must be equal, whatever the
-            # browser computed (the engine re-checks at accept).
+            # the Keccak-512 fork; Keccak-512 (64 bytes) from the
+            # fork on at every later height. ETH always SHA-256.
             if (len(h_eth) != 64
                     or any(c not in HEX for c in h_eth + h_qsc)):
                 raise ApiError("invalid swap secret hash")
@@ -1382,11 +1348,6 @@ class SwapApp:
                         if height is not None else "keccak512")
             if len(h_qsc) != (128 if qsc_rule == "keccak512" else 64):
                 raise ApiError("invalid swap secret hash")
-            if self._sha256_regime(height) and h_eth != h_qsc:
-                raise ApiError(
-                    "QSC and ETH hashlocks do not match: since the "
-                    "QSC SHA-256 timelock activation both hashlocks "
-                    "must be the same SHA-256 hash")
             sec_hashes = (h_eth, h_qsc)
         with self._create_lock:
             tx_req = None
