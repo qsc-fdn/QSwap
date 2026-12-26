@@ -27,7 +27,25 @@
     "t1_seconds": 60,
     "t2_seconds": 30,
     "qsc_confirm_margin_blocks": 0,
-    "gas_topup_shor": "1000000000"
+    "gas_topup_shor": "1000000000",
+    "eth_expected_chain_id": 11155111,
+    "eth_htlc_codehash": "",
+    "require_htlc_codehash": false,
+    "qsc_expected_network_id": "",
+    "qsc_expected_genesis_hash": "",
+    "qsc_expected_chain_id": "",
+    "require_qsc_chain_pin": false,
+    "qsc_grpc_tls": false,
+    "qsc_grpc_tls_ca_file": "",
+    "qsc_grpc_tls_server_name": "",
+    "qsc_allow_insecure_grpc": true,
+    "max_qsc_shor": "0",
+    "max_eth_wei": "0",
+    "max_open_maker_swaps": 0,
+    "require_expected_rate": false,
+    "require_quote_id": false,
+    "inventory_reservation_ttl_seconds": 1800,
+    "stuck_settle_max_attempts": 5
   },
   "sepolia": {
     "eth_chain_id": 11155111,
@@ -39,13 +57,19 @@
         "address": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
         "decimals": 6,
         "min_amount": "0.1",
-        "label": "USDC"
+        "label": "USDC",
+        "max_amount": "10500",
+        "codehash": "",
+        "htlc_codehash": ""
       },
       "USDT": {
         "address": "0x027847Dc41C7a3198a28B9c7B27B5a0BC5bD23A0",
         "decimals": 6,
         "min_amount": "0.1",
-        "label": "USDT (test)"
+        "label": "USDT (test)",
+        "max_amount": "10500",
+        "codehash": "",
+        "htlc_codehash": ""
       }
     },
     "qsc_node": "qsc-node.example.com:19009",
@@ -57,7 +81,25 @@
     "t1_seconds": 7200,
     "t2_seconds": 3600,
     "qsc_confirm_margin_blocks": 12,
-    "gas_topup_shor": "10000000000"
+    "gas_topup_shor": "10000000000",
+    "eth_expected_chain_id": 11155111,
+    "eth_htlc_codehash": "",
+    "require_htlc_codehash": false,
+    "qsc_expected_network_id": "",
+    "qsc_expected_genesis_hash": "",
+    "qsc_expected_chain_id": "",
+    "require_qsc_chain_pin": false,
+    "qsc_grpc_tls": false,
+    "qsc_grpc_tls_ca_file": "",
+    "qsc_grpc_tls_server_name": "",
+    "qsc_allow_insecure_grpc": false,
+    "max_qsc_shor": "100000000000000",
+    "max_eth_wei": "5000000000000000000",
+    "max_open_maker_swaps": 20,
+    "require_expected_rate": false,
+    "require_quote_id": false,
+    "inventory_reservation_ttl_seconds": 1800,
+    "stuck_settle_max_attempts": 5
   },
   "mainnet": {
     "eth_chain_id": 1,
@@ -71,14 +113,20 @@
         "decimals": 6,
         "min_amount": "0.1",
         "label": "USDC",
-        "htlc": "0x5fA58e4E89c85B8d678Ade970bD6afD4311aF17E"
+        "htlc": "0x5fA58e4E89c85B8d678Ade970bD6afD4311aF17E",
+        "max_amount": "10500",
+        "codehash": "",
+        "htlc_codehash": ""
       },
       "USDT": {
         "address": "0xdAC17F958D2ee523a2206206994597C13D831ec7",
         "decimals": 6,
         "min_amount": "0.1",
         "label": "USDT",
-        "htlc": "0xCF5E5e28848cFe779f7Fb711C57857Cb3b144A19"
+        "htlc": "0xCF5E5e28848cFe779f7Fb711C57857Cb3b144A19",
+        "max_amount": "10500",
+        "codehash": "",
+        "htlc_codehash": ""
       }
     },
     "qsc_node": "qsc-node.example.com:19009",
@@ -90,6 +138,24 @@
     "t1_seconds": 7200,
     "t2_seconds": 3600,
     "qsc_confirm_margin_blocks": 12,
-    "gas_topup_shor": "10000000000"
+    "gas_topup_shor": "10000000000",
+    "eth_expected_chain_id": 1,
+    "eth_htlc_codehash": "",
+    "require_htlc_codehash": true,
+    "qsc_expected_network_id": "",
+    "qsc_expected_genesis_hash": "",
+    "qsc_expected_chain_id": "",
+    "require_qsc_chain_pin": true,
+    "qsc_grpc_tls": false,
+    "qsc_grpc_tls_ca_file": "",
+    "qsc_grpc_tls_server_name": "",
+    "qsc_allow_insecure_grpc": false,
+    "max_qsc_shor": "100000000000000",
+    "max_eth_wei": "5000000000000000000",
+    "max_open_maker_swaps": 20,
+    "require_expected_rate": true,
+    "require_quote_id": true,
+    "inventory_reservation_ttl_seconds": 1800,
+    "stuck_settle_max_attempts": 5
   }
 }

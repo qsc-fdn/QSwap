@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from types import SimpleNamespace
 
 from qsc.crypto.address import address_from_pk
 from qsc.generated import qsc_pb2
@@ -70,6 +71,7 @@ class FakeQsc:
         # fetchable (H1). Locks are deep by default; tests set a lock's
         # "confirmations" (or this) to model a shallow counterparty lock.
         self.required_confirmations = 1
+        self.spend_txs = {}
 
     def height(self):
         return self.height_value
@@ -119,6 +121,8 @@ class FakeQsc:
             "hash_at_height": self.height_value + 1, "secret_hex": None,
         }
         self.txs.append(lock_id)
+        sender = bytes(key.address)
+        self.balances[sender] = self.balance(sender) - int(amount)
         return lock_id, self._record_b64(lock_id)
 
     def _record_b64(self, lock_id):
@@ -170,6 +174,14 @@ class FakeQsc:
         lock["secret_hex"] = secret.hex()
         tx = self._next_id()
         self.txs.append(tx)
+        lock["spend_tx"] = tx
+        self.spend_txs[tx] = {
+            "kind": "claim", "lock_id": lock_id_hex,
+            "from": bytes(key.address).hex(), "secret_hex": secret.hex(),
+            "block_number": self.height_value,
+            "confirmations": int(lock.get("spend_confirmations", 100))}
+        ben = bytes(lock["beneficiary"])
+        self.balances[ben] = self.balance(ben) + int(lock["amount"])
         return tx
 
     def refund_lock(self, key, lock_id_hex, record_b64, fee=0):
@@ -181,21 +193,87 @@ class FakeQsc:
         lock["status"] = "refunded"
         tx = self._next_id()
         self.txs.append(tx)
+        lock["spend_tx"] = tx
+        self.spend_txs[tx] = {
+            "kind": "refund", "lock_id": lock_id_hex,
+            "from": bytes(key.address).hex(), "secret_hex": None,
+            "block_number": self.height_value,
+            "confirmations": int(lock.get("spend_confirmations", 100))}
+        sender = bytes(lock["sender"])
+        self.balances[sender] = self.balance(sender) + int(lock["amount"])
         return tx
 
     def transfer(self, key, to_address, amount, fee=0):
         self.topups.append((bytes(to_address), int(amount)))
         tx = self._next_id()
         self.txs.append(tx)
+        sender = bytes(key.address)
+        self.balances[sender] = self.balance(sender) - int(amount)
+        ben = bytes(to_address)
+        self.balances[ben] = self.balance(ben) + int(amount)
         return tx
+
+    def get_transaction(self, txhash_hex):
+        spend = self.spend_txs.get(str(txhash_hex).lower())
+        if spend is not None:
+            return SimpleNamespace(
+                confirmations=int(spend.get("confirmations", 100)),
+                block_number=int(spend.get("block_number", 0)), tx=None)
+        lock = self.locks.get(str(txhash_hex).lower())
+        if lock is not None:
+            return SimpleNamespace(
+                confirmations=int(lock.get("confirmations", 100)),
+                block_number=11, tx=None)
+        return SimpleNamespace(confirmations=0, block_number=0, tx=None)
+
+    def check_settle_tx(self, tx_hash, lock_id_hex, record_b64, kind,
+                        expected_from_hex):
+        spend = self.spend_txs.get(str(tx_hash).lower())
+        if spend is None:
+            raise ValueError("QSC settle transaction not found")
+        if spend["kind"] != kind:
+            raise ValueError(f"QSC transaction is not a {kind}")
+        if spend["lock_id"].lower() != str(lock_id_hex).lower():
+            raise ValueError("QSC settle transaction is for another lock")
+        if spend["from"].lower() != str(expected_from_hex).lower():
+            raise ValueError("QSC settle transaction sender does not match")
+        lock = self.locks.get(str(lock_id_hex).lower())
+        if lock is None:
+            raise ValueError("QSC lock not found")
+        record = qsc_pb2.TimelockRecord()
+        record.ParseFromString(base64.b64decode(record_b64))
+        if (bytes(record.sender) != bytes(lock["sender"])
+                or bytes(record.beneficiary) != bytes(lock["beneficiary"])
+                or int(record.amount) != int(lock["amount"])
+                or bytes(record.secret_hash) != bytes(lock["secret_hash"])
+                or int(record.unlock_height) != int(lock["unlock_height"])
+                or int(record.refund_height) != int(lock["refund_height"])):
+            raise ValueError("QSC settle transaction record mismatch")
+        if kind == "claim":
+            secret = bytes.fromhex(spend["secret_hex"] or "")
+            if self._hash(secret, lock["hash_at_height"],
+                          lock["secret_hash"]) != lock["secret_hash"]:
+                raise ValueError(
+                    "QSC claim secret does not match the lock hashlock")
+        return {"confirmations": int(spend.get("confirmations", 100)),
+                "block_number": int(spend.get("block_number", 0)),
+                "secret_hex": spend.get("secret_hex")}
+
+    def spend_secret(self, tx_hash, lock_id_hex):
+        spend = self.spend_txs.get(str(tx_hash).lower())
+        if not spend or spend["kind"] != "claim":
+            return None
+        if spend["lock_id"].lower() != str(lock_id_hex).lower():
+            return None
+        return spend.get("secret_hex")
 
     # ---- browser wallet prepare / submit ----------------------------
     def _hold(self, kind, args):
         self._prep_seq += 1
         token = f"prep-{kind}-{self._prep_seq}"
         self._pending[token] = (kind, args)
-        return {"tx": token, "hash": "00" * 32, "nonce": 1, "fee": 0,
-                "size": 100}
+        return {"tx": token, "hash": "00" * 32, "chain_id": "00" * 32,
+                "nonce": 1, "fee": 0, "size": 100}
 
     def prepare_create_lock(self, pk, scheme, beneficiary, amount,
                             unlock_height, refund_height, secret_hash,
@@ -241,9 +319,14 @@ class FakeQsc:
         if depth < max(1, int(self.required_confirmations)):
             return QscLockInfo("pending", 11, confirmations=depth)
         if lock["status"] in ("claimed", "refunded"):
+            spend = self.spend_txs.get(lock.get("spend_tx") or "", {})
             return QscLockInfo(
-                lock["status"], 11, lock.get("secret_hex"),
-                confirmations=int(lock.get("spend_confirmations", 100)))
+                lock["status"],
+                int(spend.get("block_number", 11)),
+                lock.get("secret_hex"), lock.get("spend_tx"),
+                confirmations=int(spend.get(
+                    "confirmations",
+                    lock.get("spend_confirmations", 100))))
         return QscLockInfo(lock["status"], 11, lock.get("secret_hex"),
                            confirmations=depth)
 
@@ -263,9 +346,36 @@ class FakeEth:
         # "confirmations" to model a shallow counterparty lock.
         self.required_confirmations = 1
         self.confirmations = 1
+        self.decimals_by_token = {}
 
     def balance(self, address):
         return int(self.eth_balances.get(str(address).lower(), 10 ** 19))
+
+    def token_decimals(self, token):
+        return int(self.decimals_by_token.get(str(token).lower(), 6))
+
+    def _token_key(self, token, owner):
+        key = (str(token).lower(), str(owner).lower())
+        if key in self.token_balances:
+            return key
+        if str(token).lower() in self.token_balances:
+            return str(token).lower()
+        return None
+
+    def _debit_token(self, token, owner, amount):
+        key = self._token_key(token, owner)
+        if key is not None:
+            self.token_balances[key] = int(self.token_balances[key]) - int(amount)
+
+    def _credit_token(self, token, owner, amount):
+        if str(token).lower() == "0x" + "0" * 40:
+            addr = str(owner).lower()
+            self.eth_balances[addr] = self.balance(owner) + int(amount)
+            return
+        key = self._token_key(token, owner) or \
+            (str(token).lower(), str(owner).lower())
+        self.token_balances[key] = int(
+            self.token_balances.get(key, 0)) + int(amount)
 
     def lock_fee_upper_bound(self, token, owner, amount_units):
         return int(self.lock_fee)
@@ -290,6 +400,8 @@ class FakeEth:
         }
         tx = self._next_id()
         self.swaps[hashlock_hex]["lock_tx"] = tx
+        addr = str(key.address).lower()
+        self.eth_balances[addr] = self.balance(key.address) - int(amount_wei)
         return tx
 
     def lock_token(self, key, hashlock_hex, recipient, token, amount_units,
@@ -304,6 +416,7 @@ class FakeEth:
         }
         tx = self._next_id()
         self.swaps[hashlock_hex]["lock_tx"] = tx
+        self._debit_token(token, key.address, amount_units)
         return tx
 
     def find_lock_tx(self, hashlock_hex):
@@ -338,7 +451,12 @@ class FakeEth:
         tx = self._next_id()
         self.tx_info[tx] = {"kind": "claim",
                             "from": str(key.address).lower(),
-                            "hashlock": str(hashlock_hex).lower().removeprefix("0x")}
+                            "hashlock": str(hashlock_hex).lower().removeprefix("0x"),
+                            "secret_hex": pre.hex(),
+                            "block_timestamp": int(self.clock()),
+                            "confirmations": int(s.get("confirmations", 100))}
+        self._credit_token(s.get("token", "0x" + "0" * 40),
+                           s["recipient"], s["amount"])
         return tx
 
     def refund(self, key, hashlock_hex):
@@ -349,7 +467,11 @@ class FakeEth:
         tx = self._next_id()
         self.tx_info[tx] = {"kind": "refund",
                             "from": str(key.address).lower(),
-                            "hashlock": str(hashlock_hex).lower().removeprefix("0x")}
+                            "hashlock": str(hashlock_hex).lower().removeprefix("0x"),
+                            "block_timestamp": int(self.clock()),
+                            "confirmations": int(s.get("confirmations", 100))}
+        self._credit_token(s.get("token", "0x" + "0" * 40),
+                           s["initiator"], s["amount"])
         return tx
 
     def check_settle_tx(self, tx_hash, expected_from, hashlock_hex, kind):
@@ -362,6 +484,22 @@ class FakeEth:
             raise ValueError("ETH transaction sender does not match")
         if info["hashlock"] != str(hashlock_hex).lower().removeprefix("0x"):
             raise ValueError("ETH transaction hashlock does not match")
+        if kind == "claim":
+            secret = bytes.fromhex(info.get("secret_hex") or "")
+            if sha256_bytes(secret).hex() != info["hashlock"]:
+                raise ValueError(
+                    "ETH claim preimage does not match the hashlock")
+        return {"confirmations": int(info.get("confirmations", 100)),
+                "block_number": 1,
+                "block_timestamp": info.get("block_timestamp"),
+                "preimage": info.get("secret_hex")}
+
+    def find_claim_secret(self, hashlock_hex, scan_blocks=None):
+        want = str(hashlock_hex).lower().removeprefix("0x")
+        for info in self.tx_info.values():
+            if info.get("kind") == "claim" and info.get("hashlock") == want:
+                return info.get("secret_hex")
+        return None
 
     def token_balance(self, token, owner):
         key = (str(token).lower(), str(owner).lower())

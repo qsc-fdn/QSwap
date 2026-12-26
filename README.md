@@ -311,6 +311,46 @@ USDT `0xCF5E5e28848cFe779f7Fb711C57857Cb3b144A19`. Garden timelocks are in
 Ethereum blocks; the adapter converts them and keeps the hashlock-to-order map
 in `<state>/eth_orders.json`. The adapter does not support native ETH.
 
+### Chain pinning, caps and stuck settlements (H5/M3/M4/M6)
+
+- **Ethereum identity:** the adapter verifies `eth_chainId` against
+  `eth_expected_chain_id` (defaults to `eth_chain_id`) and, when pinned,
+  the keccak256 of HTLC/token runtime code (`eth_htlc_codehash`, per-token
+  `codehash`/`htlc_codehash`) before trusting a lock or sending a tx.
+  Mainnet sets `require_htlc_codehash`, so the shipped empty Garden
+  codehashes must be filled in from a trusted source before real funds
+  move; a mismatch or missing pin fails closed. Token `decimals()` is
+  verified on-chain against config before pricing a swap. Secret-revealing
+  ETH claims use an explicit gas limit, never `eth_estimateGas`, so the
+  preimage is not sent to the RPC before broadcast.
+- **QSC identity/transport:** pin the node with any of
+  `qsc_expected_network_id`, `qsc_expected_genesis_hash`,
+  `qsc_expected_chain_id` (mainnet requires at least one). Mainnet refuses
+  plain gRPC: set `qsc_grpc_tls` (plus `qsc_grpc_tls_ca_file` /
+  `qsc_grpc_tls_server_name` for a private CA), or explicitly set
+  `qsc_allow_insecure_grpc` only for a same-host/trusted-network node.
+  Web env equivalents: `QSC_SWAP_QSC_GRPC_TLS=1`,
+  `QSC_SWAP_QSC_GRPC_CA_FILE`, `QSC_SWAP_QSC_ALLOW_INSECURE_GRPC=1`,
+  `QSC_SWAP_QSC_EXPECTED_*`, `QSC_SWAP_ETH_HTLC_CODEHASH`. CLI flags:
+  `--qsc-grpc-tls`, `--qsc-allow-insecure-grpc`, `--qsc-expected-*`,
+  `--eth-htlc-codehash`.
+- **Maker caps/quote binding:** maker accepts enforce `max_qsc_shor`,
+  `max_eth_wei`, per-token `max_amount` and `max_open_maker_swaps`
+  (sepolia/mainnet default: 100k QSC, 10500 stablecoin, 20 open), and
+  atomically reserve inventory in the maker store so concurrent accepts
+  cannot race the same balance. Mainnet also requires a quoted price:
+  web swaps must carry a live `quote_id`, CLI maker accepts need
+  `--expected-rate` or `--quote-url`.
+- **Settlement marking/stuck states:** browser claim/refund marks verify
+  tx contents, height/timeout window and confirmation depth; a shallow
+  verified tx is `pending_confirmation` and the worker re-marks it at
+  depth. Maker settlement never silently stalls: claimed-without-secret,
+  unknown-at-refund-height and failed claims/refunds set
+  `settle_state`/`settle_alert` on the record (view status
+  `needs_attention`), keep retrying recovery (secret recovery, refund/
+  claim probes after `stuck_settle_max_attempts`), and CLI `settle`
+  exits non-zero while flagged.
+
 ## CLI
 
 Common options on swap commands: `--network sepolia|mainnet`, `--qsc-node`,

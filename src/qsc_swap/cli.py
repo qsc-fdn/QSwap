@@ -15,7 +15,8 @@ from .config import load_config
 from .crypto import (eth_to_wei, qsc_to_shor, shor_to_qsc, wei_to_eth)
 from .eth_side import build_eth_htlc
 from .maker import fetch_quote, make_quote, serve_quote
-from .qsc_side import QscChain, generate_qsc_key, load_qsc_key, save_qsc_key
+from .qsc_side import (build_qsc_chain, generate_qsc_key,
+                       load_qsc_key, save_qsc_key)
 from .state import SwapStore
 from .swap import SwapEngine
 
@@ -46,7 +47,27 @@ def _build(args):
         cfg.eth_rpc = args.eth_rpc
     if getattr(args, "qsc_node", None):
         cfg.qsc_node = args.qsc_node
-    qsc = QscChain(cfg.qsc_node, cfg.qsc_keccak512_height, cfg.qsc_confirmations)
+    # H5 operator overrides (config file values are the defaults).
+    if getattr(args, "qsc_grpc_tls", False):
+        cfg.qsc_grpc_tls = True
+    if getattr(args, "qsc_grpc_ca_file", None):
+        cfg.qsc_grpc_tls_ca_file = args.qsc_grpc_ca_file
+    if getattr(args, "qsc_grpc_server_name", None):
+        cfg.qsc_grpc_tls_server_name = args.qsc_grpc_server_name
+    if getattr(args, "qsc_allow_insecure_grpc", False):
+        cfg.qsc_allow_insecure_grpc = True
+    if getattr(args, "qsc_expected_network_id", None):
+        cfg.qsc_expected_network_id = args.qsc_expected_network_id
+    if getattr(args, "qsc_expected_genesis_hash", None):
+        cfg.qsc_expected_genesis_hash = \
+            args.qsc_expected_genesis_hash.lower().removeprefix("0x")
+    if getattr(args, "qsc_expected_chain_id", None):
+        cfg.qsc_expected_chain_id = \
+            args.qsc_expected_chain_id.lower().removeprefix("0x")
+    if getattr(args, "eth_htlc_codehash", None):
+        cfg.eth_htlc_codehash = \
+            args.eth_htlc_codehash.lower().removeprefix("0x")
+    qsc = build_qsc_chain(cfg)
     eth = build_eth_htlc(cfg, _state_dir(args))
     engine = SwapEngine(qsc, eth, SwapStore(_state_dir(args)), cfg,
                         qsc_key=_qsc_key(args), eth_key=_eth_key(args))
@@ -153,6 +174,34 @@ def cmd_taker_claim_qsc(args):
     _print(record)
 
 
+def _expected_rate(args, order):
+    """Quoted ETH-per-QSC price for a maker accept (M6).
+
+    From --expected-rate directly, or derived from a maker quote
+    (--quote-url, qsc_per_eth) after checking the quote is for this
+    maker and the order is inside its limits. None when neither is
+    given; mainnet config then refuses the accept.
+    """
+    if getattr(args, "expected_rate", None):
+        return Decimal(str(args.expected_rate))
+    if getattr(args, "quote_url", None):
+        quote = fetch_quote(args.quote_url)
+        if quote.maker_eth.lower() != str(order.get("maker_eth", "")).lower():
+            raise SystemExit("quote maker_eth does not match the order")
+        qsc_amount = Decimal(int(order["amount_qsc_shor"])) / Decimal(10 ** 9)
+        eth_amount = Decimal(int(order["amount_eth_wei"])) / Decimal(10 ** 18)
+        if not (Decimal(str(quote.min_qsc)) <= qsc_amount
+                <= Decimal(str(quote.max_qsc))):
+            raise SystemExit("order QSC amount is outside the quote limits")
+        if not (Decimal(str(quote.min_eth)) <= eth_amount
+                <= Decimal(str(quote.max_eth))):
+            raise SystemExit("order ETH amount is outside the quote limits")
+        if quote.qsc_per_eth <= 0:
+            raise SystemExit("quote has an invalid rate")
+        return Decimal(1) / Decimal(str(quote.qsc_per_eth))
+    return None
+
+
 def cmd_maker_eth(args):
     engine = _build(args)
     with open(args.order) as fh:
@@ -164,6 +213,7 @@ def cmd_maker_eth(args):
         int(o["amount_eth_wei"]), int(o["amount_qsc_shor"]),
         int(o["qsc_unlock_height"]), int(o["qsc_refund_height"]),
         trusted_hash_link=args.trust_order_hashes,
+        expected_rate=_expected_rate(args, o),
         eth_lock_tx=o.get("eth_lock_tx"))
     _write_order(args.order_out or f"{record.id}.accept.json", {
         "swap_id": record.id, "qsc_lock_tx": record.qsc_lock_tx,
@@ -213,7 +263,8 @@ def cmd_maker_qsc(args):
         o["hash_eth"], o["hash_qsc"], o["taker_eth"], o["taker_qsc"],
         int(o["amount_eth_wei"]), int(o["amount_qsc_shor"]),
         o["qsc_lock_tx"], o["qsc_record_b64"],
-        trusted_hash_link=args.trust_order_hashes)
+        trusted_hash_link=args.trust_order_hashes,
+        expected_rate=_expected_rate(args, o))
     _print({"swap_id": record.id, "eth_lock_tx": record.eth_lock_tx})
 
 
@@ -237,6 +288,12 @@ def cmd_settle(args):
             break
         time.sleep(args.poll)
     _print(record)
+    if getattr(record, "settle_state", "") in (
+            "needs_attention", "unknown_at_refund", "claimed_no_secret"):
+        # M4: a stuck settlement is a visible failure, not success.
+        print(f"settlement needs attention: {record.settle_alert}",
+              file=sys.stderr)
+        raise SystemExit(2)
 
 
 def cmd_refund(args):
@@ -277,6 +334,20 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--qsc-key", default=None)
     g.add_argument("--eth-key", default=None)
     g.add_argument("--eth-key-file", default=None)
+    g.add_argument("--qsc-grpc-tls", action="store_true",
+                   help="use TLS for the QSC node gRPC channel")
+    g.add_argument("--qsc-grpc-ca-file", default=None,
+                   help="CA bundle for QSC gRPC TLS (private CA)")
+    g.add_argument("--qsc-grpc-server-name", default=None,
+                   help="TLS server name override for the QSC node")
+    g.add_argument("--qsc-allow-insecure-grpc", action="store_true",
+                   help="explicitly allow plain gRPC on mainnet "
+                   "(same-host/trusted-network node only)")
+    g.add_argument("--qsc-expected-network-id", default=None)
+    g.add_argument("--qsc-expected-genesis-hash", default=None)
+    g.add_argument("--qsc-expected-chain-id", default=None)
+    g.add_argument("--eth-htlc-codehash", default=None,
+                   help="keccak256 of the HTLC runtime code to pin")
 
     s = sub.add_parser("keygen", help="generate a QSC key file")
     s.add_argument("--out", default=None)
@@ -323,6 +394,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--trust-order-hashes", action="store_true",
                    help="accept an order whose hashes cannot be linked "
                    "(post-fork Keccak-512 regime; trusted takers only)")
+    s.add_argument("--expected-rate", default=None,
+                   help="quoted ETH/token per QSC; required on mainnet")
+    s.add_argument("--quote-url", default=None,
+                   help="maker quote URL to derive the expected rate")
     s.set_defaults(func=cmd_maker_eth)
 
     s = sub.add_parser("taker-qsc", parents=[g],
@@ -340,6 +415,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--trust-order-hashes", action="store_true",
                    help="accept an order whose hashes cannot be linked "
                    "(post-fork Keccak-512 regime; trusted takers only)")
+    s.add_argument("--expected-rate", default=None,
+                   help="quoted ETH/token per QSC; required on mainnet")
+    s.add_argument("--quote-url", default=None,
+                   help="maker quote URL to derive the expected rate")
     s.set_defaults(func=cmd_maker_qsc)
 
     s = sub.add_parser("claim-eth", parents=[g])
