@@ -365,3 +365,12 @@ def test_qsc_wait_tx_does_not_block_other_sends():
     sent = [Transaction.from_pbdata(t) for t in qsc._stub.sent]
     assert [t.type for t in sent] == ["create_timelock", "transfer"]
     assert [int(t.nonce) for t in sent] == [1, 2]
+
+
+def test_loopback_grpc_disables_http_proxy():
+    from qsc_swap.qsc_side import _channel_options
+    for target in ("127.0.0.1:19509", "localhost:19509", "[::1]:19509",
+                   "127.0.0.5:1"):
+        assert _channel_options(target) == [("grpc.enable_http_proxy", 0)]
+    for target in ("node.example.com:19509", "203.0.113.7:19509"):
+        assert _channel_options(target) == []
