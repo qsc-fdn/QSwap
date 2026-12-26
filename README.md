@@ -359,9 +359,10 @@ in `<state>/eth_orders.json`. The adapter does not support native ETH.
   `eth_expected_chain_id` (defaults to `eth_chain_id`) and, when pinned,
   the keccak256 of HTLC/token runtime code (`eth_htlc_codehash`, per-token
   `codehash`/`htlc_codehash`) before trusting a lock or sending a tx.
-  Mainnet sets `require_htlc_codehash`, so the shipped empty Garden
-  codehashes must be filled in from a trusted source before real funds
-  move; a mismatch or missing pin fails closed. Token `decimals()` is
+  Mainnet sets `require_htlc_codehash`; the shipped Garden/token
+  codehashes were read via `eth_getProof` codeHash from public RPC on
+  2026-12-26 (see docs/OPERATOR-PINS.md for provenance and the
+  unverified-address caveat); a mismatch or missing pin fails closed. Token `decimals()` is
   verified on-chain against config before pricing a swap. Secret-revealing
   ETH claims use an explicit gas limit, never `eth_estimateGas`, so the
   preimage is not sent to the RPC before broadcast.
