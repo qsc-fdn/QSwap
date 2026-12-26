@@ -3,8 +3,12 @@
 Implements the first phases of [PLAN.md](PLAN.md): one secret, two hashes.
 
 - Ethereum lock: `SHA-256(secret)` in QuantaSwap's `HTLCv3` contract.
-- QSC lock: `Keccak-512(secret)` in QSC's native timelock (after the hash fork),
-  `SHA-256(secret)` before it.
+- QSC lock: `Keccak-512(secret)` in QSC's native timelock (after the hash
+  fork), `SHA-256(secret)` before it. Node consensus is unchanged, so
+  post-fork the two hashlocks never match and the maker cannot verify a
+  browser taker's hash link: browser-secret swaps are refused on mainnet
+  unless the operator explicitly sets `QSC_SWAP_ALLOW_TRUSTED_HASH_LINK=1`
+  (trusted, capped takers only).
 - No QSC consensus change. The CLI uses a simple quote and out-of-band JSON
   order exchange with one first-party maker.
 
@@ -13,9 +17,12 @@ Implements the first phases of [PLAN.md](PLAN.md): one secret, two hashes.
 - Python package `qsc_swap`: config, crypto, QSC timelock adapter, ETH HTLCv3
   adapter, swap state machine (taker + maker, both directions, refunds), local
   state store, CLI, simple HTTP quote server, and a local web app.
-- Tests: 52 pass with in-memory chain fakes, including post-fork heights,
-  browser-signed Ethereum flows, QSC wallet login, USDC/USDT swaps, and the
-  Garden Finance mainnet HTLC adapter.
+- Tests: roughly 220 offline tests pass with in-memory chain fakes
+  (plus 26 devnet integration tests, skipped without local chains),
+  including post-fork heights, browser-signed Ethereum flows, QSC
+  wallet login, USDC/USDT swaps, and the Garden Finance mainnet HTLC
+  adapter. CI is ready to paste in `docs/CI.md` (the workflow file
+  itself must be added via the GitHub web editor).
 - Live devnet run done (real QSC devnet node + anvil fork of Sepolia with the
   deployed `HTLCv3` code): both directions complete, both refund paths, and one
   swap driven from the browser UI. The devnet was past the Keccak-512 fork
@@ -45,7 +52,11 @@ qsc-swap-web --network devnet --state-dir /tmp/qsc-web \
   **Maker desk** tab shows only after login with the maker QSC address
   (`state/keys/maker_qsc.json`). Other users see Swap and their own History.
   The server rejects maker calls (`/api/settings`, `accept`, `settle`) from
-  other users with `403 maker only`.
+  other users with `403 maker only`. For production, pin the desk to a
+  separate admin origin (`QSC_SWAP_ADMIN_ORIGIN`, see
+  `docs/MAKER_DESK.md`) so the maker key is only ever unlocked there;
+  without one, startup and maker login warn that the desk shares the
+  public taker origin.
 - Ethereum side assets: ERC-20 stablecoins from `config/networks.json`
   (`eth_tokens`). Native ETH is not offered for swaps. On Sepolia, USDC is the Circle test
   token (`0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238`) and USDT is QuantaSwap's
@@ -75,7 +86,8 @@ qsc-swap-web --network devnet --state-dir /tmp/qsc-web \
   or refund the other side.
 - Security limits: the unlocked QSC key and the session token stay in the
   browser tab (`sessionStorage`), not in `localStorage`. Login has per-IP
-  limits, a table size cap and a 12 h idle session limit. A browser tx reply
+  limits, a table size cap, a 12 h idle and 24 h absolute
+  session limit, and a strict CSP/security headers on every response. A browser tx reply
   waits at most 60 s, and only two such waits run at once; other requests
   get `429 try again`. A slow chain call in one swap does not block the
   other swaps or the API. `/api/status` shows the maker wallets only to the
@@ -88,18 +100,30 @@ qsc-swap-web --network devnet --state-dir /tmp/qsc-web \
   only with the claim, after the maker has locked. The local server taker
   wallet (login off) and the CLI still make the secret on the server. See
   `docs/AUDIT_REPORT.md` (2026-12-24 review).
-- The backend holds the maker wallet and a legacy taker wallet in
-  `<state>/keys` (mode 0600) and drives the same `SwapEngine` as the CLI.
-  For local runs `<state>` is the project folder `state/` (gitignored),
-  unless `--state-dir` or `QSC_SWAP_STATE_DIR` is set. The maker keys are
+- Custody model: the backend holds the maker wallet (hot inventory)
+  and a legacy server taker wallet in `<state>/keys` (mode 0600) and
+  drives the same `SwapEngine` as the CLI. For local runs `<state>`
+  is the project folder `state/` (gitignored), unless `--state-dir`
+  or `QSC_SWAP_STATE_DIR` is set. The maker keys are
   `state/keys/maker_qsc.json` and `state/keys/maker_eth.key`.
-  The server creates each swap secret and stores it in the taker state file
-  (mode 0600). This is a custodial taker model: browser QSC claim and refund
-  requests include the secret in `tx_request`, so the user trusts the server
-  with the secret while the swap is open. PLAN §6 (secret made in WebCrypto,
-  never sent to a server) is not implemented yet. The maker is shared by all
-  logged-in users; each QSC wallet login is a separate taker with its own
-  history.
+  A logged-in browser taker is **not** custodial for keys or the
+  secret: the QSC/ETH keys stay in the browser, the swap secret is
+  generated in the browser (WebCrypto), kept in `localStorage` with a
+  7-day expiry for claim/refund recovery, and only its two hashes are
+  sent at order time; the secret reaches the server with the claim,
+  after the maker has locked, and is then persisted server-side for
+  settlement. Because post-fork the maker cannot verify the two
+  hashes share one secret, those browser-secret swaps are refused on
+  mainnet unless `QSC_SWAP_ALLOW_TRUSTED_HASH_LINK=1` (trusted,
+  capped takers only; see the guard note at the top). The legacy
+  server taker wallet (login-off local mode) and the CLI still
+  generate the secret server-side, which is custodial for that
+  flow. The maker is shared by all logged-in users; each QSC wallet
+  login is a separate taker with its own history. Maker inventory is
+  bounded by the caps below (`max_qsc_shor`, `max_eth_wei`,
+  per-token `max_amount`, `max_open_maker_swaps`; sepolia/mainnet
+  defaults 100k QSC / 10500 stablecoin / 20 open) and by the wallet
+  balance you fund — keep it small.
 - A background worker auto-accepts new orders (toggle in the Maker desk),
   claims the maker's side after the secret is revealed, and refunds at timeout.
 - The taker claim and refund start by themselves. On each poll the page
@@ -131,20 +155,31 @@ qsc-swap-web --network devnet --state-dir /tmp/qsc-web \
   only one matches, pasted words fill the next boxes, and the checksum is
   checked as soon as all 24 words are valid. The phrase and key are returned to the browser and are not
   stored on the server. The signing code (`qsc_pq.js`, `sphincs.js`,
-  `wallet_crypto.js`, `bip39.js`) is vendored at `web/vendor/`. The login is `POST /api/login/challenge` then
-  `POST /api/login` with a signature from the wallet key. Signing in chooses
-  the browser ETH wallet (see below). The unlocked key is kept in
-  `localStorage` (`qswap.qsc.unlocked.v1`) so reloads, new tabs and browser
-  restarts stay signed in. Logging out clears it. This key is not encrypted
-  while stored; anyone who can use this browser profile can use the wallet.
+  `wallet_crypto.js`, `bip39.js`) is vendored at `web/vendor/` and
+  pinned by SHA-384 in `web/vendor-manifest.json` when generated
+  (Subresource Integrity; see `docs/VENDOR.md`). The login is
+  `POST /api/login/challenge` then `POST /api/login` with a signature
+  from the wallet key; the browser first verifies the challenge
+  message's domain/origin, address and expiry against the page
+  before signing, and likewise decodes and verifies every
+  server-supplied QSC/ETH transaction request (recipient, amount,
+  hashlock, timeout, contract) against the terms captured at swap
+  creation before signing — a mismatch is refused, never signed
+  blind. Signing in chooses the browser ETH wallet (see below). The
+  unlocked key is kept only in `sessionStorage`
+  (`qswap.qsc.session.v1`), so it survives a same-tab reload but not
+  a tab close or browser restart; logging out clears it. It is not
+  encrypted while stored; anyone who can use this browser profile
+  and tab can use the wallet.
 - Ethereum wallet choice on the Swap page: **App wallet** (server taker key, the
   default before login) or **Browser wallet**. The browser wallet can be MetaMask
   (`window.ethereum`) or an in-page wallet created or imported from an
   ethers keystore file. The browser holds the encrypted key in `localStorage`
   (`qswap.eth.keystore`) and signs the Ethereum lock, claim and refund there.
   ethers.js 6.17.0 (MIT) is vendored at `web/vendor/ethers.umd.min.js`.
-- QSC login returns a session token. The page keeps it in `localStorage`
-  (`qswap.qsc.token.v1`) and sends it in the `X-QSwap-Session` header on every
+- QSC login returns a session token. The page keeps it in
+  `sessionStorage` (`qswap.qsc.token.v1`, cleared on logout) and
+  sends it in the `X-QSwap-Session` header on every
   API call. The session cookie still works too. This keeps the login working in
   the Android MetaMask in-app browser, which does not always send cookies.
   On phones, the swap entry point shows a choice before the QSC login: an
@@ -200,8 +235,10 @@ qsc-swap-web --network devnet --state-dir /tmp/qsc-web \
   - Responder orders: the maker re-checks the quoted price, the QSC timeout
     window and the hashlock link. `qsc-swap maker-eth` / `maker-qsc` refuse
     post-fork orders whose two hashes cannot be linked to one secret unless
-    `--trust-order-hashes` is given; the web app generates both hashes from
-    one secret and marks them trusted.
+    `--trust-order-hashes` is given; a browser taker generates both
+    hashes from its own secret, which the maker cannot link-verify
+    post-fork, so mainnet refuses those swaps without the explicit
+    `QSC_SWAP_ALLOW_TRUSTED_HASH_LINK=1` opt-in (above).
   - `submitted` waits for receipts outside the global lock; the pending QSC
     request is popped only after a successful submit.
   - Chain confirmations: Sepolia 6 ETH / 3 QSC blocks; mainnet 32 ETH /
@@ -214,8 +251,11 @@ qsc-swap-web --network devnet --state-dir /tmp/qsc-web \
     records).
   - Settings prices and limits are stored as decimal strings and checked with
     `Decimal`.
-- The server is Flask's built-in threaded server bound to `127.0.0.1`. Use a
-  real WSGI server and TLS if you expose it beyond this computer.
+- `qsc-swap-web` uses Flask's built-in threaded server bound to
+  `127.0.0.1` for local runs. For deployment use the gunicorn unit
+  and TLS proxy in `deploy/` (mainnet refuses an insecure cookie),
+  a separate maker-desk admin origin (`docs/MAKER_DESK.md`), and
+  `QSC_SWAP_REQUIRE_VENDOR_MANIFEST=1` (`docs/VENDOR.md`).
 
 ### Deployment
 
@@ -251,6 +291,26 @@ addresses. The helper now only checks that the escrow address is 64 bytes, and
 the QSC-side tests cover post-fork lock, claim and refund with a 64-byte
 Keccak-512 hash.
 
+### Revoking old ERC-20 allowances
+
+Approvals are exact-amount, but an older unlimited approval persists
+until revoked. `scripts/revoke_allowances.py` lists the maker
+wallet's USDC/USDT allowances to the HTLCv3 and Garden spender
+contracts from `config/networks.json` (dry-run by default) and sends
+`approve(spender, 0)` only with `--execute`; `--network` is required
+and the RPC chain id is checked against the profile first:
+
+```sh
+PYTHONPATH=src python3 scripts/revoke_allowances.py --network mainnet
+PYTHONPATH=src python3 scripts/revoke_allowances.py --network mainnet --execute
+```
+
+The maker key comes from `--key-file` or `MAKER_ETH_PRIVATE_KEY` /
+`ETH_PRIVATE_KEY` and is never printed; `--owner 0x...` allows a
+keyless dry run. Note `/api/status` only exposes the ETH RPC origin
+(never a keyed URL), so the browser wallet needs an RPC endpoint
+whose origin works keylessly.
+
 ## Setup
 
 Requires Python >= 3.10 and a QSC_node checkout (pinned commit `764e177`)
@@ -279,24 +339,74 @@ QuantaSwap `HTLCv3` Sepolia address, the public Sepolia RPC
 (`https://ethereum-sepolia-rpc.publicnode.com`), and a placeholder QSC node address. Set `--qsc-node` or `QSC_SWAP_QSC_NODE` for a live node.
 `devnet` points at a local QSC devnet gRPC port (`127.0.0.1:19319`) and an
 anvil fork of Sepolia (`http://127.0.0.1:8546`) with short timeouts.
-`mainnet` has the public Ethereum RPC (`https://ethereum-rpc.publicnode.com`),
-a placeholder QSC node address (set `--qsc-node` or `QSC_SWAP_QSC_NODE`), and real USDC/USDT addresses. It
+`mainnet` ships with a public Ethereum RPC
+(`https://ethereum-rpc.publicnode.com`) and a placeholder QSC node
+address (`qsc-node.example.com`) — both are placeholders, and the
+app and CLI **refuse to start on mainnet** until they are replaced
+with operator endpoints (`--qsc-node`/`QSC_SWAP_QSC_NODE`,
+`--eth-rpc`/`QSC_SWAP_ETH_RPC`; a public RPC needs the explicit
+`QSC_SWAP_ALLOW_PUBLIC_RPC=1` opt-in). It has the real USDC/USDT
+addresses. It
 uses Garden Finance's audited per-token HTLC contracts
 (`eth_htlc_adapter: garden`): USDC `0x5fA58e4E89c85B8d678Ade970bD6afD4311aF17E`,
 USDT `0xCF5E5e28848cFe779f7Fb711C57857Cb3b144A19`. Garden timelocks are in
 Ethereum blocks; the adapter converts them and keeps the hashlock-to-order map
 in `<state>/eth_orders.json`. The adapter does not support native ETH.
 
+### Chain pinning, caps and stuck settlements (H5/M3/M4/M6)
+
+- **Ethereum identity:** the adapter verifies `eth_chainId` against
+  `eth_expected_chain_id` (defaults to `eth_chain_id`) and, when pinned,
+  the keccak256 of HTLC/token runtime code (`eth_htlc_codehash`, per-token
+  `codehash`/`htlc_codehash`) before trusting a lock or sending a tx.
+  Mainnet sets `require_htlc_codehash`, so the shipped empty Garden
+  codehashes must be filled in from a trusted source before real funds
+  move; a mismatch or missing pin fails closed. Token `decimals()` is
+  verified on-chain against config before pricing a swap. Secret-revealing
+  ETH claims use an explicit gas limit, never `eth_estimateGas`, so the
+  preimage is not sent to the RPC before broadcast.
+- **QSC identity/transport:** pin the node with any of
+  `qsc_expected_network_id`, `qsc_expected_genesis_hash`,
+  `qsc_expected_chain_id` (mainnet requires at least one). Mainnet refuses
+  plain gRPC: set `qsc_grpc_tls` (plus `qsc_grpc_tls_ca_file` /
+  `qsc_grpc_tls_server_name` for a private CA), or explicitly set
+  `qsc_allow_insecure_grpc` only for a same-host/trusted-network node.
+  Web env equivalents: `QSC_SWAP_QSC_GRPC_TLS=1`,
+  `QSC_SWAP_QSC_GRPC_CA_FILE`, `QSC_SWAP_QSC_ALLOW_INSECURE_GRPC=1`,
+  `QSC_SWAP_QSC_EXPECTED_*`, `QSC_SWAP_ETH_HTLC_CODEHASH`. CLI flags:
+  `--qsc-grpc-tls`, `--qsc-allow-insecure-grpc`, `--qsc-expected-*`,
+  `--eth-htlc-codehash`.
+- **Maker caps/quote binding:** maker accepts enforce `max_qsc_shor`,
+  `max_eth_wei`, per-token `max_amount` and `max_open_maker_swaps`
+  (sepolia/mainnet default: 100k QSC, 10500 stablecoin, 20 open), and
+  atomically reserve inventory in the maker store so concurrent accepts
+  cannot race the same balance. Mainnet also requires a quoted price:
+  web swaps must carry a live `quote_id`, CLI maker accepts need
+  `--expected-rate` or `--quote-url`.
+- **Settlement marking/stuck states:** browser claim/refund marks verify
+  tx contents, height/timeout window and confirmation depth; a shallow
+  verified tx is `pending_confirmation` and the worker re-marks it at
+  depth. Maker settlement never silently stalls: claimed-without-secret,
+  unknown-at-refund-height and failed claims/refunds set
+  `settle_state`/`settle_alert` on the record (view status
+  `needs_attention`), keep retrying recovery (secret recovery, refund/
+  claim probes after `stuck_settle_max_attempts`), and CLI `settle`
+  exits non-zero while flagged.
+
 ## CLI
 
 Common options on swap commands: `--network sepolia|mainnet`, `--qsc-node`,
-`--eth-rpc`, `--qsc-key FILE`, `--eth-key HEX` (or `ETH_PRIVATE_KEY`),
+`--eth-rpc`, `--qsc-key FILE`, `--eth-key-file FILE` (or the
+`QSC_SWAP_ETH_KEY` environment variable; there is no `--eth-key`
+argv option — argv leaks via `ps`/history — and the CLI never
+prints the swap secret or private keys; `show`/`settle`/etc.
+redact them),
 `--state-dir DIR` (default `~/.qsc_swap/state`).
 
 ```sh
 # keys and quote
 qsc-swap keygen --out qsc_key.json
-qsc-swap address --qsc-key qsc_key.json --eth-key 0x...
+QSC_SWAP_ETH_KEY=0x... qsc-swap address --qsc-key qsc_key.json
 qsc-swap quote --rate 1000 --min-qsc 1 --max-qsc 100 --maker-qsc Q... --maker-eth 0x...
 qsc-swap quote --serve 127.0.0.1:8095 ...      # HTTP GET /quote
 

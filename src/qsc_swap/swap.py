@@ -5,6 +5,7 @@ Adapters are injected so tests can use in-memory fakes.
 """
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from contextlib import contextmanager
@@ -14,10 +15,12 @@ from eth_utils import to_checksum_address
 
 from .config import NATIVE_TOKEN
 from .crypto import (
-    SHOR_PER_QSC, blocks_for_seconds, eth_claim_margin_seconds,
-    eth_hashlock, eth_settle_margin_seconds, generate_secret,
-    qsc_claim_margin_blocks, qsc_reveal_eth_margin_seconds,
-    qsc_secret_hash, sha256_bytes, slow_qsc_block_seconds)
+    SHOR_PER_QSC, blocks_for_seconds, cfg_qsc_hash_rule,
+    check_timelock_caps,
+    eth_claim_margin_seconds, eth_hashlock, eth_settle_margin_seconds,
+    generate_secret, qsc_claim_margin_blocks,
+    qsc_reveal_eth_margin_seconds, qsc_secret_hash, sha256_bytes,
+    slow_qsc_block_seconds)
 from .eth_side import EthTxError
 from .qsc_side import QscRejectedError, decode_lock_record
 from .state import SwapRecord, SwapStore
@@ -25,6 +28,9 @@ from .state import SwapRecord, SwapStore
 
 class SwapError(RuntimeError):
     pass
+
+
+log = logging.getLogger(__name__)
 
 
 def _norm_token(token) -> str:
@@ -64,32 +70,380 @@ class SwapEngine:
 
     def _check_amounts(self, amount_eth_wei: int, amount_qsc_shor: int,
                        eth_token=None) -> None:
-        symbol, _label, _decimals, min_units = self._asset(eth_token)
+        symbol, _label, decimals, min_units = self._asset(eth_token)
         if int(amount_eth_wei) < int(min_units):
             raise SwapError(f"{symbol} amount below minimum")
         if int(amount_qsc_shor) < self.cfg.min_qsc_shor:
             raise SwapError("QSC amount below minimum")
+        self._verify_token_decimals(eth_token, symbol, decimals)
+
+    def _verify_token_decimals(self, eth_token, symbol: str,
+                               decimals: int) -> None:
+        """Verify configured token decimals on-chain (M6).
+
+        Pricing/amount conversion trusts cfg decimals; a wrong value
+        (or a substituted token) silently misprices every swap. The
+        real adapter reads decimals() (and verifies chain/codehash
+        pins first). Adapters without the method are only tolerated
+        off mainnet, where fakes/custom adapters may not implement it.
+        """
+        token = _norm_token(eth_token)
+        if token.lower() == NATIVE_TOKEN:
+            return
+        fn = getattr(self.eth, "token_decimals", None)
+        if fn is None:
+            if getattr(self.cfg, "production", False):
+                raise SwapError(
+                    "ETH adapter cannot verify token decimals on-chain; "
+                    "refusing to price a mainnet swap from config alone")
+            return
+        try:
+            actual = int(fn(token))
+        except Exception as exc:
+            raise SwapError(
+                f"could not verify {symbol} decimals on-chain: {exc}")
+        if actual != int(decimals):
+            raise SwapError(
+                f"{symbol} decimals mismatch: config says {decimals}, "
+                f"token contract reports {actual}; refusing to swap")
+
+    def _check_maker_caps(self, amount_eth_wei: int,
+                          amount_qsc_shor: int, eth_token=None) -> None:
+        """Per-swap maker caps from config (M6), 0 = uncapped."""
+        max_qsc = int(getattr(self.cfg, "max_qsc_shor", 0) or 0)
+        if max_qsc and int(amount_qsc_shor) > max_qsc:
+            raise SwapError(
+                f"swap exceeds the maker QSC cap ({amount_qsc_shor} "
+                f"shor > {max_qsc} shor)")
+        token = _norm_token(eth_token)
+        if token.lower() == NATIVE_TOKEN:
+            max_eth = int(getattr(self.cfg, "max_eth_wei", 0) or 0)
+            if max_eth and int(amount_eth_wei) > max_eth:
+                raise SwapError(
+                    f"swap exceeds the maker ETH cap ({amount_eth_wei} "
+                    f"wei > {max_eth} wei)")
+            return
+        for info in getattr(self.cfg, "eth_tokens", {}).values():
+            if info.address.lower() == token.lower():
+                max_units = int(getattr(info, "max_units", 0) or 0)
+                if max_units and int(amount_eth_wei) > max_units:
+                    raise SwapError(
+                        f"swap exceeds the maker {info.symbol} cap "
+                        f"({amount_eth_wei} > {max_units} base units)")
+                return
+
+    # ---- griefing controls (M7) ------------------------------------
+    @property
+    def auto_accept_enabled(self) -> bool:
+        """Effective auto-accept default (off on mainnet unless opted in)."""
+        fn = getattr(self.cfg, "auto_accept_enabled", None)
+        if fn is not None:
+            return bool(fn)
+        return not bool(getattr(self.cfg, "production", False))
+
+    def _check_auto_accept(self, auto_accept: bool) -> None:
+        if auto_accept and not self.auto_accept_enabled:
+            raise SwapError(
+                "auto-accept is disabled on this network "
+                "(maker_auto_accept); a maker must accept manually")
+
+    def _max_t1(self) -> int:
+        return int(getattr(self.cfg, "max_t1_seconds", 0) or 0) or 86_400
+
+    def _max_t2(self) -> int:
+        return int(getattr(self.cfg, "max_t2_seconds", 0) or 0) or 43_200
+
+    def _accept_expiry(self) -> int:
+        return max(0, int(getattr(
+            self.cfg, "maker_accept_expiry_seconds", 0) or 0))
+
+    def _check_eth_lock_age(self, eth_timeout: int) -> None:
+        """Cap + accept-expiry for a taker ETH lock (direction A)."""
+        remaining = int(eth_timeout) - int(self.clock())
+        if remaining > self._max_t1():
+            raise SwapError(
+                f"ETH lock timelock is excessive ({remaining}s left, "
+                f"cap {self._max_t1()}s); refusing to accept")
+        expiry = self._accept_expiry()
+        if expiry and remaining < int(self.cfg.t1_seconds) - expiry:
+            raise SwapError(
+                "ETH lock is too old to accept at the quoted terms "
+                f"(accept expiry {expiry}s); the taker must re-lock "
+                "at a fresh quote")
+
+    def _check_qsc_lock_age(self, lock, t2_seconds: int) -> None:
+        """Cap + accept-expiry for a taker QSC lock (direction B)."""
+        height = self.qsc.height()
+        interval = int(self.cfg.qsc_block_interval)
+        margin = int(self.cfg.qsc_confirm_margin_blocks)
+        refund_in = int(lock.refund_height) - int(height)
+        if refund_in > blocks_for_seconds(self._max_t1(), interval,
+                                          margin + 2):
+            raise SwapError(
+                "QSC lock refund height is excessive "
+                f"({refund_in} blocks away, cap about "
+                f"{blocks_for_seconds(self._max_t1(), interval)}); "
+                "refusing to accept")
+        if int(lock.unlock_height) - int(height) > \
+                blocks_for_seconds(max(int(t2_seconds),
+                                       int(self.cfg.t2_seconds)),
+                                   interval):
+            raise SwapError(
+                "QSC lock unlock height is too far in the future; "
+                "the ETH leg would expire before the QSC leg is "
+                "claimable")
+        expiry = self._accept_expiry()
+        if expiry and refund_in * interval < \
+                int(self.cfg.t1_seconds) - expiry:
+            raise SwapError(
+                "QSC lock is too old to accept at the quoted terms "
+                f"(accept expiry {expiry}s); the taker must re-lock "
+                "at a fresh quote")
+
+    def _check_per_user_open(self, taker_eth: str, taker_qsc: str,
+                             exclude_id: str) -> None:
+        cap = int(getattr(self.cfg, "max_open_swaps_per_user", 0) or 0)
+        if cap <= 0:
+            return
+        fn = getattr(self.store, "open_swaps_for_owner", None)
+        if fn is None:
+            return
+        try:
+            open_count = int(fn(taker_eth, taker_qsc,
+                                exclude_id=exclude_id))
+        except Exception:
+            return  # the atomic reservation check still enforces it
+        if open_count >= cap:
+            raise SwapError(
+                f"taker already has {open_count} open swaps with "
+                f"this maker (per-user cap {cap}); refusing another "
+                "accept until one settles or refunds")
+
+    # ---- Garden registry sync/restore (M8/H2) -----------------------
+    def _sync_garden_terms(self, record: SwapRecord) -> None:
+        fn = getattr(self.eth, "order_terms", None) or \
+            getattr(self.eth, "export_entry", None)
+        if fn is None:
+            return
+        try:
+            entry = fn(record.hash_eth_hex)
+        except Exception:
+            entry = None
+        if entry:
+            record.set_garden_terms(entry)
+
+    def _sync_eth_anchor(self, record: SwapRecord, swap) -> None:
+        if getattr(swap, "timelock_blocks", None):
+            record.garden_timelock_blocks = int(swap.timelock_blocks)
+        if getattr(swap, "deadline_block", None):
+            record.eth_deadline_block = int(swap.deadline_block)
+        if getattr(swap, "block_number", None) and \
+                getattr(swap, "deadline_block", None):
+            record.eth_initiated_block = int(swap.block_number)
+        self._sync_garden_terms(record)
+
+    def _restore_garden_entry(self, record: SwapRecord) -> None:
+        """Rebuild the adapter registry from the record if it was lost."""
+        terms = record.garden_terms() \
+            if hasattr(record, "garden_terms") else None
+        if not terms:
+            return
+        importer = getattr(self.eth, "import_entry", None)
+        if importer is None:
+            return
+        fn = getattr(self.eth, "order_terms", None) or \
+            getattr(self.eth, "export_entry", None)
+        try:
+            if fn is not None and fn(record.hash_eth_hex):
+                return
+            importer(record.hash_eth_hex, terms)
+        except Exception as exc:
+            log.warning("could not restore Garden registry entry "
+                        "for %s: %s", record.id[:12], exc)
+
+    # ---- maker inventory reservation (M6) --------------------------
+    def inventory_reserved(self, asset: str,
+                           exclude_id: str | None = None) -> int:
+        fn = getattr(self.store, "reserved_inventory", None)
+        if fn is None:
+            return 0
+        try:
+            return int(fn(asset, exclude_id=exclude_id,
+                          now=int(self.clock())))
+        except Exception:
+            return 0
+
+    def _acquire_reservation(self, swap_id: str, asset: str,
+                             amount: int, balance: int,
+                             owner_eth: str = "",
+                             owner_qsc: str = "") -> dict:
+        """Reserve maker inventory or raise SwapError.
+
+        The reservation is atomic in the store (flock + file), so
+        concurrent accepts in this or another process cannot both
+        spend the same balance. It is held across the lock submission
+        and released once the lock is recorded (the wallet balance
+        then already excludes the locked funds) or on a clear
+        failure; an unconfirmed submission keeps it until its TTL.
+        """
+        reservation = {"swap_id": swap_id, "asset": asset,
+                       "amount": int(amount), "keep": False}
+        fn = getattr(self.store, "reserve_inventory", None)
+        if fn is None:
+            return reservation
+        try:
+            fn(swap_id, asset, int(amount), int(balance),
+               int(getattr(self.cfg,
+                           "inventory_reservation_ttl_seconds", 1800)
+                   or 1800),
+               now=int(self.clock()),
+               max_open=int(getattr(self.cfg, "max_open_maker_swaps", 0)
+                            or 0),
+               owner_eth=owner_eth, owner_qsc=owner_qsc,
+               max_per_owner=int(getattr(
+                   self.cfg, "max_open_swaps_per_user", 0) or 0))
+        except ValueError as exc:
+            raise SwapError(str(exc))
+        return reservation
+
+    def _release_reservation(self, reservation: dict) -> None:
+        if reservation.get("keep"):
+            return
+        fn = getattr(self.store, "release_inventory", None)
+        if fn is not None:
+            try:
+                fn(reservation["swap_id"])
+            except Exception:
+                pass
+
+    def _maker_balance(self, asset: str, eth_token=None) -> int:
+        try:
+            if asset == "qsc":
+                return int(self.qsc.balance(self.qsc_key.address))
+            token = _norm_token(eth_token)
+            if token.lower() == NATIVE_TOKEN:
+                return int(self.eth.balance(self.eth_key.address))
+            return int(self.eth.token_balance(
+                token, self.eth_key.address))
+        except Exception as exc:
+            raise SwapError(
+                f"could not read maker {asset} balance; refusing to "
+                f"accept without an inventory check: {exc}")
+
+    # ---- stuck settlement surfacing (M4) ---------------------------
+    def _flag_settle(self, record: SwapRecord, state: str,
+                     message: str, count_attempt: bool = True) -> SwapRecord:
+        """Record a stuck/pending settlement state and alert on it.
+
+        The record stays non-terminal so the worker keeps retrying
+        recovery; the alert is visible in views/logs instead of the
+        swap silently sitting forever.
+        """
+        now = int(self.clock())
+        changed = (record.settle_state != state
+                   or record.settle_alert != message)
+        record.settle_state = state
+        record.settle_alert = message
+        if changed or not record.settle_alert_at:
+            record.settle_alert_at = now
+        if count_attempt:
+            record.settle_attempts = int(record.settle_attempts or 0) + 1
+            record.last_settle_attempt_at = now
+        threshold = max(1, int(getattr(
+            self.cfg, "stuck_settle_max_attempts", 5) or 5))
+        if changed:
+            record.note(f"settlement {state}: {message}")
+            log.warning("swap %s settlement %s: %s",
+                        record.id[:12], state, message)
+        elif count_attempt and record.settle_attempts == threshold:
+            record.note(
+                f"settlement {state} escalated after "
+                f"{record.settle_attempts} attempts: {message}")
+            log.warning(
+                "swap %s settlement %s ESCALATED after %s attempts: %s",
+                record.id[:12], state, record.settle_attempts, message)
+        self.store.save(record)
+        return record
+
+    def _clear_settle(self, record: SwapRecord) -> None:
+        # A reservation kept for an unconfirmed lock is done once
+        # settlement progresses/terminates.
+        fn = getattr(self.store, "release_inventory", None)
+        if fn is not None:
+            try:
+                fn(record.id)
+            except Exception:
+                pass
+        if record.settle_state or record.settle_alert:
+            record.settle_state = ""
+            record.settle_alert = ""
+            record.settle_alert_at = 0
+            record.settle_attempts = 0
+            record.last_settle_attempt_at = 0
+
+    def _normal_wait(self, record: SwapRecord) -> SwapRecord:
+        """Normal waiting (not stuck): clear any stale alert."""
+        if record.settle_state:
+            self._clear_settle(record)
+            self.store.save(record)
+        return record
+
+    def _pending_confirmation(self, record: SwapRecord,
+                              message: str) -> SwapRecord:
+        return self._flag_settle(record, "pending_confirmation",
+                                 message, count_attempt=False)
 
     def _qsc_hash(self, secret: bytes, height: int) -> bytes:
-        return qsc_secret_hash(secret, height, self.cfg.qsc_keccak512_height)
+        # Height regimes (crypto.cfg_qsc_hash_rule): SHA-256 before the
+        # Keccak-512 fork, Keccak-512 from the fork on at every later
+        # height (node consensus has no SHA-256 timelock activation).
+        if cfg_qsc_hash_rule(height, self.cfg) == "sha256":
+            return sha256_bytes(secret)
+        return qsc_secret_hash(secret, None,
+                               self.cfg.qsc_keccak512_height)
+
+    @staticmethod
+    def _check_qsc_address(address_hex, what: str = "QSC address") -> None:
+        """QSC addresses are 64 bytes; reject anything else (M5)."""
+        try:
+            raw = bytes.fromhex(
+                str(address_hex or "").strip().removeprefix("0x"))
+        except (ValueError, TypeError):
+            raise SwapError(f"invalid {what}")
+        if len(raw) != 64 or not any(raw):
+            raise SwapError(f"invalid {what} length")
+
+    @staticmethod
+    def _check_eth_address(address, what: str = "ETH address") -> None:
+        try:
+            to_checksum_address(str(address or ""))
+        except Exception:
+            raise SwapError(f"invalid {what}")
 
     def _verify_hash_link(self, hash_eth_hex: str, hash_qsc_hex: str,
                           trusted: bool = False) -> None:
         """Reject an order whose two hashlocks cannot be linked to one secret.
 
-        Before the QSC Keccak-512 fork both chains use SHA-256, so equal
-        hashes prove the link. At and after the fork QSC uses Keccak-512 and
-        Ethereum uses SHA-256; the responder cannot check the link. Only a
-        caller that generated both hashes from one secret (the web app, or a
-        trusted taker) may set ``trusted``.
+        Post-fork QSC uses Keccak-512 and Ethereum uses SHA-256 at
+        every height, so the link cannot be verified from the hashes
+        alone. Only a caller that generated both hashes from one
+        secret, or an explicitly trusted taker, may set ``trusted``;
+        otherwise equal 32-byte hashes (pre-fork orders) are the only
+        verifiable link.
         """
         try:
-            he = bytes.fromhex(hash_eth_hex)
-            hq = bytes.fromhex(hash_qsc_hex)
+            he = bytes.fromhex(
+                str(hash_eth_hex or "").strip().removeprefix("0x"))
+            hq = bytes.fromhex(
+                str(hash_qsc_hex or "").strip().removeprefix("0x"))
         except (ValueError, TypeError):
             raise SwapError("invalid hashlock")
         if len(he) != 32:
             raise SwapError("invalid ETH hashlock length")
+        if len(hq) not in (32, 64):
+            # M5: an empty/short QSC secret_hash must never reach a
+            # lock, trusted or not.
+            raise SwapError("invalid QSC hashlock length")
         if trusted:
             return
         if len(hq) == 32 and he == hq:
@@ -101,8 +455,18 @@ class SwapEngine:
 
     def _check_rate(self, amount_eth_wei: int, amount_qsc_shor: int,
                     decimals: int, expected_rate) -> None:
-        """Re-check the quoted price from an untrusted order."""
+        """Re-check the quoted price from an untrusted order.
+
+        On profiles with require_expected_rate (mainnet) an accept
+        without a quoted price is refused outright (M6): the maker
+        must never lock at whatever ratio an order happens to carry.
+        """
         if expected_rate is None:
+            if getattr(self.cfg, "require_expected_rate", False):
+                raise SwapError(
+                    "maker accept requires a quoted expected_rate on "
+                    "this network; refusing to lock at an unquoted "
+                    "price")
             return
         try:
             want = Decimal(str(expected_rate))
@@ -421,6 +785,10 @@ class SwapEngine:
             self.store.save(record)
             raise
         record.eth_lock_tx = tx
+        self._sync_garden_terms(record)
+        if self._accept_expiry():
+            record.accept_expires_at = int(self.clock()) + \
+                self._accept_expiry()
         record.note("eth locked")
         self.store.save(record)
         return record
@@ -470,6 +838,13 @@ class SwapEngine:
             secret_hex = ""
             h_eth = bytes.fromhex(hashes[0])
             h_qsc = bytes.fromhex(hashes[1])
+            # Server-authoritative: in the SHA-256 regime a mismatched
+            # client-supplied pair is refused here, before the taker
+            # locks anything, whatever the browser computed. Below
+            # activation this only checks hash lengths; the webapp's
+            # mainnet trusted-hash-link guard decides acceptance.
+            self._verify_hash_link(h_eth.hex(), h_qsc.hex(),
+                                   trusted=True)
         from .crypto import plan_timeouts_eth_to_qsc
         plan = plan_timeouts_eth_to_qsc(self.clock(), height, self.cfg)
         record = SwapRecord(
@@ -487,6 +862,11 @@ class SwapEngine:
         request = self.eth.lock_request(record.hash_eth_hex, maker_eth,
                                         int(amount_eth_wei), plan.eth_timeout,
                                         token=token, owner=taker_eth)
+        self._sync_garden_terms(record)
+        if self._accept_expiry():
+            record.accept_expires_at = int(self.clock()) + \
+                self._accept_expiry()
+        self.store.save(record)
         return record, request
 
     def taker_mark_eth_lock(self, record: SwapRecord, tx_hash: str) -> SwapRecord:
@@ -509,6 +889,7 @@ class SwapEngine:
             raise SwapError("ETH lock amount mismatch")
         record.eth_lock_tx = tx_hash
         record.eth_lock_raw = None
+        self._sync_eth_anchor(record, swap)
         record.note("eth locked")
         self.store.save(record)
         return record
@@ -516,6 +897,7 @@ class SwapEngine:
     def taker_prepare_eth_claim(self, record: SwapRecord,
                                 secret_hex: str | None = None) -> dict:
         """Unsigned claim request for the taker's browser wallet."""
+        self._restore_garden_entry(record)
         swap = self._eth_get_swap(record.hash_eth_hex, record.eth_lock_tx)
         if swap.status == "claimed":
             raise SwapError("ETH swap is already claimed")
@@ -540,31 +922,116 @@ class SwapEngine:
                                       from_addr=record.taker_eth)
 
     def _check_eth_settle_tx(self, record: SwapRecord, tx_hash: str,
-                             kind: str) -> None:
-        """Reject a tx hash that is not this swap's claim or refund."""
+                             kind: str) -> dict:
+        """Verify a settle tx's contents; return depth/time facts.
+
+        Fails closed when the adapter cannot verify contents: an
+        unverified tx hash must never mark a swap settled (M3).
+        """
         checker = getattr(self.eth, "check_settle_tx", None)
         if checker is None:
-            return
+            raise SwapError(
+                "ETH adapter cannot verify settle transaction "
+                "contents; refusing to mark the swap settled")
         try:
-            checker(tx_hash, record.taker_eth, record.hash_eth_hex, kind)
+            info = checker(tx_hash, record.taker_eth,
+                           record.hash_eth_hex, kind)
         except Exception as exc:
             raise SwapError(
                 f"ETH {kind} transaction does not match this swap: {exc}")
+        return info if isinstance(info, dict) else {}
 
-    def taker_mark_eth_claim(self, record: SwapRecord,
-                             tx_hash: str) -> SwapRecord:
+    def _mark_eth_settle(self, record: SwapRecord, tx_hash: str,
+                         kind: str) -> SwapRecord:
+        """Mark a browser ETH claim/refund only after verification.
+
+        Checks (M3): the on-chain swap matches the record, the tx
+        contents are this swap's claim/refund (adapter), the tx is
+        mined/successful, its block time respects the timeout, and
+        it has reached the configured confirmation depth. A valid
+        but shallow tx is recorded as pending_confirmation (the
+        worker re-marks it at depth) instead of complete/refunded.
+        """
+        self._restore_garden_entry(record)
+        tx_field = "eth_claim_tx" if kind == "claim" else "eth_refund_tx"
+        terminal = "complete" if kind == "claim" else "refunded"
+        if record.status == terminal and getattr(record, tx_field):
+            if getattr(record, tx_field).lower() == str(tx_hash).lower():
+                return record
+            raise SwapError(f"ETH swap is already {terminal}")
         swap = self.eth.get_swap(record.hash_eth_hex)
-        if swap.status != "claimed":
-            raise SwapError(f"ETH swap is {swap.status}, not claimed")
-        self._check_eth_settle_tx(record, tx_hash, "claim")
-        record.eth_claim_tx = tx_hash
-        record.status = "complete"
-        record.note("eth claimed")
+        want_status = "claimed" if kind == "claim" else "refunded"
+        # Contents first: even when the swap status lags, a verified
+        # mined tx can be recorded as pending; an unverified hash
+        # is rejected whatever the status says.
+        info = self._check_eth_settle_tx(record, tx_hash, kind)
+        if swap.status != want_status:
+            setattr(record, tx_field, tx_hash)
+            return self._pending_confirmation(
+                record,
+                f"ETH {kind} tx verified but swap status is "
+                f"{swap.status}, not {want_status} yet; waiting for "
+                "the chain/index to catch up")
+        if kind == "claim":
+            if swap.recipient.lower() != record.taker_eth.lower():
+                raise SwapError("ETH swap recipient mismatch")
+            if swap.initiator.lower() != record.maker_eth.lower():
+                raise SwapError("ETH swap initiator mismatch")
+        else:
+            if swap.initiator.lower() != record.taker_eth.lower():
+                raise SwapError("ETH swap initiator mismatch")
+            if swap.recipient.lower() != record.maker_eth.lower():
+                raise SwapError("ETH swap recipient mismatch")
+        if swap.token.lower() != record.eth_token.lower():
+            raise SwapError("ETH swap is not the agreed token")
+        if int(swap.amount) != int(record.amount_eth_wei):
+            raise SwapError("ETH swap amount mismatch")
+        timeout = int(swap.timeout or record.eth_timeout or 0)
+        block_ts = info.get("block_timestamp")
+        if block_ts is not None and timeout:
+            if kind == "claim" and int(block_ts) > timeout:
+                raise SwapError(
+                    "ETH claim was mined after the swap timeout")
+            if kind == "refund" and int(block_ts) < timeout:
+                raise SwapError(
+                    "ETH refund was mined before the swap timeout")
+        elif kind == "refund" and timeout and \
+                int(self.clock()) < timeout:
+            setattr(record, tx_field, tx_hash)
+            return self._pending_confirmation(
+                record,
+                "ETH refund tx verified but the local clock is "
+                "before the swap timeout; waiting to confirm the "
+                "timeout has passed")
+        depths = [int(d) for d in (getattr(swap, "confirmations", None),
+                                   info.get("confirmations"))
+                  if d is not None]
+        need = max(1, int(self.cfg.eth_confirmations))
+        if not depths and need > 1:
+            raise SwapError(
+                "ETH settle confirmation depth is unknown; refusing "
+                "to mark the swap settled")
+        depth = min(depths) if depths else 1
+        setattr(record, tx_field, tx_hash)
+        if depth < need:
+            return self._pending_confirmation(
+                record,
+                f"ETH {kind} has {depth} of {need} confirmations; "
+                "waiting for confirmation depth before marking "
+                f"the swap {terminal}")
+        record.status = terminal
+        self._clear_settle(record)
+        record.note(f"eth {kind}ed" if kind == "claim" else "eth refunded")
         self.store.save(record)
         return record
 
+    def taker_mark_eth_claim(self, record: SwapRecord,
+                             tx_hash: str) -> SwapRecord:
+        return self._mark_eth_settle(record, tx_hash, "claim")
+
     def taker_prepare_eth_refund(self, record: SwapRecord) -> dict:
         """Unsigned refund request for the taker's browser wallet."""
+        self._restore_garden_entry(record)
         swap = self.eth.get_swap(record.hash_eth_hex)
         if swap.status == "refunded":
             raise SwapError("ETH swap is already refunded")
@@ -577,15 +1044,7 @@ class SwapEngine:
 
     def taker_mark_eth_refund(self, record: SwapRecord,
                               tx_hash: str) -> SwapRecord:
-        swap = self.eth.get_swap(record.hash_eth_hex)
-        if swap.status != "refunded":
-            raise SwapError(f"ETH swap is {swap.status}, not refunded")
-        self._check_eth_settle_tx(record, tx_hash, "refund")
-        record.eth_refund_tx = tx_hash
-        record.status = "refunded"
-        record.note("eth refunded")
-        self.store.save(record)
-        return record
+        return self._mark_eth_settle(record, tx_hash, "refund")
 
     def taker_claim_qsc(self, record: SwapRecord, qsc_lock_tx: str,
                         qsc_record_b64: str) -> SwapRecord:
@@ -635,6 +1094,7 @@ class SwapEngine:
         return int(self.clock()) >= int(swap.timeout)
 
     def taker_refund_eth(self, record: SwapRecord) -> SwapRecord:
+        self._restore_garden_entry(record)
         swap = self.eth.get_swap(record.hash_eth_hex)
         if swap.status == "refunded":
             record.status = "refunded"
@@ -652,13 +1112,21 @@ class SwapEngine:
         return record
 
     # ---- direction A: ETH -> QSC, maker (responder) -----------------
-    def qsc_claim_topup(self, taker_qsc: str) -> int:
-        """QSC amount the taker still needs for the claim fee.
-
-        Returns 0 when the taker already has enough QSC. The amount is at
-        most the configured gas top-up.
-        """
+    def _topup_cap(self) -> int:
         cap = max(0, int(self.cfg.gas_topup_shor))
+        hard = int(getattr(self.cfg, "gas_topup_max_shor", 0) or 0)
+        return min(cap, hard) if hard else cap
+
+    def qsc_claim_topup_checked(self, taker_qsc: str) -> int | None:
+        """Claim-fee shortfall, or None when it cannot be verified.
+
+        M7: an unreadable balance/fee estimate must defer the top-up,
+        not send the full cap unconditionally to a taker who may
+        already have the fee (or may abandon the swap).
+        """
+        cap = self._topup_cap()
+        if cap <= 0:
+            return 0
         estimator = getattr(self.qsc, "claim_fee_estimate", None)
         if estimator is None:
             needed = cap
@@ -666,23 +1134,77 @@ class SwapEngine:
             try:
                 needed = max(0, int(estimator()))
             except Exception:
-                needed = cap
+                return None
         needed = min(needed, cap)
         if needed <= 0:
             return 0
         try:
             balance = int(self.qsc.balance(bytes.fromhex(taker_qsc)))
         except Exception:
-            return needed
+            return None
         return max(0, needed - balance)
 
+    def qsc_claim_topup(self, taker_qsc: str) -> int:
+        """QSC amount the taker still needs for the claim fee.
+
+        Returns 0 when the taker already has enough QSC. The amount is at
+        most the configured gas top-up cap. Legacy int contract for
+        callers that already verified both legs; the engine's own
+        top-up path uses qsc_claim_topup_checked and defers on None.
+        """
+        checked = self.qsc_claim_topup_checked(taker_qsc)
+        return self._topup_cap() if checked is None else checked
+
     def _maker_qsc_topup(self, record: SwapRecord) -> SwapRecord:
-        """Send the taker claim-fee top-up once; retry-safe."""
+        """Send the taker claim-fee top-up once; retry-safe.
+
+        Only when verified/needed (M7): both legs open, the QSC
+        claim window reached (unless configured otherwise), and a
+        verified fee shortfall. Anything unverifiable defers to the
+        next worker poll instead of paying out unconditionally.
+        """
         if record.gas_topup_tx or record.gas_topup_skipped:
             return record
-        if record.status in ("complete", "refunded", "failed"):
+        if record.terminal:
             return record
-        topup_amount = self.qsc_claim_topup(record.taker_qsc)
+        if getattr(self.cfg, "gas_topup_delay_until_unlock", True) and \
+                self.qsc.height() < int(record.qsc_unlock_height):
+            return record  # not claimable yet; worker retries at unlock
+        if self.qsc.height() >= int(record.qsc_refund_height):
+            record.gas_topup_skipped = True
+            record.note("claim window closed; no gas top-up sent")
+            self.store.save(record)
+            return record
+        # Verify both legs are still open before paying anything.
+        try:
+            swap = self._eth_get_swap(record.hash_eth_hex,
+                                      record.eth_lock_tx)
+        except Exception:
+            return record
+        if swap.status in ("claimed", "refunded", "none"):
+            record.gas_topup_skipped = True
+            record.note(f"ETH leg is {swap.status}; no gas top-up")
+            self.store.save(record)
+            return record
+        if swap.status != "open":
+            return record  # pending/unknown: defer, do not pay yet
+        if record.qsc_lock_tx:
+            try:
+                info = self.qsc.lock_status(
+                    record.qsc_lock_tx, from_height=1,
+                    record_b64=record.qsc_lock_record_b64)
+            except Exception:
+                return record
+            if info.status in ("claimed", "refunded"):
+                record.gas_topup_skipped = True
+                record.note(f"QSC leg is {info.status}; no gas top-up")
+                self.store.save(record)
+                return record
+            if info.status != "open":
+                return record
+        topup_amount = self.qsc_claim_topup_checked(record.taker_qsc)
+        if topup_amount is None:
+            return record  # unverified shortfall: defer
         if topup_amount <= 0:
             record.gas_topup_skipped = True
             record.note("taker has enough QSC for the claim fee")
@@ -706,7 +1228,8 @@ class SwapEngine:
                        taker_eth: str, taker_qsc: str, amount_eth_wei: int,
                        amount_qsc_shor: int, unlock_height: int,
                        refund_height: int, trusted_hash_link: bool = False,
-                       expected_rate=None, eth_lock_tx: str | None = None) -> SwapRecord:
+                       expected_rate=None, eth_lock_tx: str | None = None,
+                       auto_accept: bool = False) -> SwapRecord:
         """Accept direction A idempotently: never lock QSC twice.
 
         A retry/double-accept for the same hashlock returns the existing
@@ -717,18 +1240,23 @@ class SwapEngine:
             return self._maker_lock_qsc(
                 hash_eth_hex, hash_qsc_hex, taker_eth, taker_qsc,
                 amount_eth_wei, amount_qsc_shor, unlock_height,
-                refund_height, trusted_hash_link, expected_rate, eth_lock_tx)
+                refund_height, trusted_hash_link, expected_rate, eth_lock_tx,
+                auto_accept)
 
     def _maker_lock_qsc(self, hash_eth_hex, hash_qsc_hex, taker_eth,
                         taker_qsc, amount_eth_wei, amount_qsc_shor,
                         unlock_height, refund_height, trusted_hash_link,
-                        expected_rate, eth_lock_tx) -> SwapRecord:
+                        expected_rate, eth_lock_tx,
+                        auto_accept=False) -> SwapRecord:
+        self._check_qsc_address(taker_qsc, "taker QSC address")
+        self._check_eth_address(taker_eth, "taker ETH address")
         existing = self._load_existing(hash_eth_hex)
         if existing is not None:
             self._check_existing_matches(
                 existing, "eth_to_qsc", hash_qsc_hex, taker_eth, taker_qsc,
                 amount_eth_wei, amount_qsc_shor)
             if existing.qsc_lock_tx:
+                self._release_reservation({'swap_id': existing.id})
                 return self._maker_qsc_topup(existing)
             found = self._find_qsc_lock(
                 existing.maker_qsc, taker_qsc, amount_qsc_shor, hash_qsc_hex)
@@ -745,6 +1273,7 @@ class SwapEngine:
                 existing.qsc_lock_unconfirmed = False
                 existing.note("qsc lock found on chain")
                 self.store.save(existing)
+                self._release_reservation({'swap_id': existing.id})
                 return self._maker_qsc_topup(existing)
             if existing.qsc_lock_unconfirmed:
                 # A previous submission may still land; locking again could
@@ -802,13 +1331,31 @@ class SwapEngine:
                 record.qsc_lock_record_b64 = canonical
                 record.note("qsc lock found on chain")
                 self.store.save(record)
+                self._release_reservation({'swap_id': record.id})
                 return self._maker_qsc_topup(record)
+        # M7 griefing controls for a new lock (recovery above exempt).
+        self._check_auto_accept(auto_accept)
+        self._check_eth_lock_age(int(swap.timeout))
+        self._check_per_user_open(taker_eth, taker_qsc, hash_eth_hex)
         self._verify_hash_link(hash_eth_hex, hash_qsc_hex, trusted_hash_link)
         self._check_rate(amount_eth_wei, amount_qsc_shor, decimals,
                          expected_rate)
+        self._check_maker_caps(amount_eth_wei, amount_qsc_shor, token)
         if int(refund_height) <= int(unlock_height):
             raise SwapError("invalid QSC lock heights")
         height = self.qsc.height()
+        # Cap the supplied QSC window (M7): a far-future unlock/refund
+        # would lock maker QSC for an excessive option period. A
+        # window in the past is moved forward below, not rejected.
+        max_window = blocks_for_seconds(
+            self._max_t2(), self.cfg.qsc_block_interval,
+            self.cfg.qsc_confirm_margin_blocks)
+        if int(unlock_height) - int(height) > max_window or \
+                int(refund_height) - int(height) > max_window or \
+                int(refund_height) - int(unlock_height) > max_window:
+            raise SwapError(
+                "QSC lock window is excessive; refusing to lock "
+                "maker QSC for that long")
         # A QSC lock must open above the block that includes it. If the order
         # waited past its planned claim height, move the window forward
         # instead of rejecting the order forever.
@@ -851,81 +1398,256 @@ class SwapEngine:
                 eth_timeout=int(swap.timeout), eth_token=token,
                 eth_asset=symbol, eth_decimals=decimals)
             record.eth_lock_tx = eth_lock_tx
-        self.store.save(record)
+        # M6: atomically reserve the QSC inventory before locking, so
+        # concurrent accepts cannot race the same balance. Released
+        # once the lock is recorded (balance then excludes it); kept
+        # until TTL when the submission outcome is unconfirmed.
+        self._sync_eth_anchor(record, swap)
+        if self._accept_expiry():
+            record.accept_expires_at = int(swap.timeout) - (
+                int(self.cfg.t1_seconds) - self._accept_expiry())
+        reservation = self._acquire_reservation(
+            record.id, "qsc", int(amount_qsc_shor),
+            self._maker_balance("qsc"),
+            owner_eth=taker_eth, owner_qsc=taker_qsc)
         try:
-            lock_id, record_b64 = self.qsc.create_lock(
-                self.qsc_key, bytes.fromhex(taker_qsc), amount_qsc_shor,
-                unlock_height, refund_height, bytes.fromhex(hash_qsc_hex))
-        except QscRejectedError:
-            # A clear node rejection: no QSC is locked on chain. Remove the
-            # record so the order can be accepted again.
-            self.store.delete(record.id)
-            raise
-        except Exception as exc:
-            # Timeout or transport error: the node may have accepted the
-            # lock before the reply was lost. Keep the record as unconfirmed
-            # so the worker/retry can find the lock with find_create_lock_tx
-            # instead of locking a second time.
-            record.qsc_lock_unconfirmed = True
-            record.note(f"qsc lock submission unconfirmed: {exc}")
             self.store.save(record)
-            raise
-        record.qsc_lock_tx = lock_id
-        record.qsc_lock_record_b64 = record_b64
-        record.qsc_lock_unconfirmed = False
-        record.note("qsc locked")
-        self.store.save(record)
-        return self._maker_qsc_topup(record)
+            try:
+                lock_id, record_b64 = self.qsc.create_lock(
+                    self.qsc_key, bytes.fromhex(taker_qsc),
+                    amount_qsc_shor, unlock_height, refund_height,
+                    bytes.fromhex(hash_qsc_hex))
+            except QscRejectedError:
+                # A clear node rejection: no QSC is locked on chain.
+                # Remove the record so the order can be accepted again.
+                self.store.delete(record.id)
+                raise
+            except Exception as exc:
+                # Timeout or transport error: the node may have
+                # accepted the lock before the reply was lost. Keep
+                # the record (and the inventory reservation) as
+                # unconfirmed so the worker/retry can find the lock
+                # with find_create_lock_tx instead of locking again.
+                reservation["keep"] = True
+                record.qsc_lock_unconfirmed = True
+                record.note(f"qsc lock submission unconfirmed: {exc}")
+                self.store.save(record)
+                raise
+            record.qsc_lock_tx = lock_id
+            record.qsc_lock_record_b64 = record_b64
+            record.qsc_lock_unconfirmed = False
+            record.note("qsc locked")
+            self.store.save(record)
+            return self._maker_qsc_topup(record)
+        finally:
+            self._release_reservation(reservation)
 
     def maker_settle_a(self, record: SwapRecord) -> SwapRecord:
+        """Settle direction A, surfacing stuck states (M4).
+
+        Never silently falls through: a claimed lock with no usable
+        secret, an unknown lock at refund height, or a failed claim
+        sets settle_state/settle_alert on the record (visible in
+        views/logs), keeps it non-terminal, and the next poll retries
+        recovery. Returns the record instead of raising for chain
+        states the worker can retry.
+        """
+        if record.status in ("complete", "refunded"):
+            return record
+        self._restore_garden_entry(record)
+        try:
+            return self._maker_settle_a(record)
+        except Exception as exc:
+            log.warning("maker settle A %s failed: %s",
+                        record.id[:12], exc)
+            return self._flag_settle(
+                record, "needs_attention",
+                f"maker settlement could not progress "
+                f"({type(exc).__name__}); will retry")
+
+    def _maker_settle_a(self, record: SwapRecord) -> SwapRecord:
         if not record.qsc_lock_tx:
-            raise SwapError("QSC lock tx is not recorded yet")
+            return self._flag_settle(
+                record, "needs_attention",
+                "QSC lock tx is not recorded yet; waiting for lock "
+                "recovery before settlement")
         info = self.qsc.lock_status(record.qsc_lock_tx, from_height=1,
                                     record_b64=record.qsc_lock_record_b64)
-        if info.status == "claimed" and info.secret_hex:
-            secret = bytes.fromhex(info.secret_hex)
+        if info.status == "claimed":
+            secret_hex = info.secret_hex
+            if not secret_hex and info.tx_hash:
+                fn = getattr(self.qsc, "spend_secret", None)
+                if fn is not None:
+                    try:
+                        secret_hex = fn(info.tx_hash, record.qsc_lock_tx)
+                    except Exception:
+                        secret_hex = None
+            if not secret_hex and record.secret_hex:
+                secret_hex = record.secret_hex
+            if not secret_hex:
+                return self._flag_settle(
+                    record, "claimed_no_secret",
+                    "QSC lock is claimed but no secret is available "
+                    "from the node yet; cannot claim the ETH leg, "
+                    "will keep retrying secret recovery")
+            try:
+                secret = bytes.fromhex(
+                    str(secret_hex).removeprefix("0x"))
+            except ValueError:
+                secret = b""
             if eth_hashlock(secret) != bytes.fromhex(record.hash_eth_hex):
-                raise SwapError("revealed secret does not match the ETH hashlock")
+                return self._flag_settle(
+                    record, "needs_attention",
+                    "revealed secret does not match the ETH hashlock; "
+                    "refusing to claim, manual review needed")
             if record.qsc_lock_record_b64:
                 qsc_record = decode_lock_record(record.qsc_lock_record_b64)
                 expected_qsc = bytes(qsc_record.secret_hash)
             else:
                 expected_qsc = bytes.fromhex(record.hash_qsc_hex)
             if expected_qsc != bytes.fromhex(record.hash_qsc_hex):
-                raise SwapError("QSC lock record hashlock mismatch")
+                return self._flag_settle(
+                    record, "needs_attention",
+                    "QSC lock record hashlock mismatch; manual "
+                    "review needed")
             if (qsc_secret_hash(secret, None, self.cfg.qsc_keccak512_height)
                     != expected_qsc and
                     sha256_bytes(secret) != expected_qsc):
-                raise SwapError("revealed secret does not match the QSC hashlock")
+                return self._flag_settle(
+                    record, "needs_attention",
+                    "revealed secret does not match the QSC hashlock; "
+                    "refusing to claim, manual review needed")
+            # Secret is public on chain now; persist it before the
+            # ETH claim so a crash cannot lose the recovery path.
+            record.secret_hex = secret.hex()
             swap = self.eth.get_swap(record.hash_eth_hex)
             if swap.status == "claimed":
+                depth = getattr(swap, "confirmations", None)
+                need = max(1, int(self.cfg.eth_confirmations))
+                if depth is not None and int(depth) < need:
+                    return self._pending_confirmation(
+                        record,
+                        f"ETH claim has {depth} of {need} "
+                        "confirmations; waiting for depth")
                 record.status = "complete"
+                self._clear_settle(record)
+                record.note("eth claimed")
                 self.store.save(record)
                 return record
-            tx = self.eth.claim(self.eth_key, record.hash_eth_hex, secret.hex())
+            if swap.status in ("refunded", "none", "unknown"):
+                return self._flag_settle(
+                    record, "needs_attention",
+                    f"QSC leg was claimed but the ETH leg is "
+                    f"{swap.status}; cannot settle automatically, "
+                    "manual review needed")
+            try:
+                tx = self.eth.claim(self.eth_key, record.hash_eth_hex,
+                                    secret.hex())
+            except EthTxError as exc:
+                if exc.tx_hash:
+                    record.eth_claim_tx = exc.tx_hash
+                    record.eth_claim_raw = exc.raw_hex
+                return self._flag_settle(
+                    record, "needs_attention",
+                    "ETH claim submission is unconfirmed; will "
+                    "check the chain and retry")
+            except Exception:
+                return self._flag_settle(
+                    record, "needs_attention",
+                    "ETH claim failed; will check the chain and retry")
             record.eth_claim_tx = tx
-            record.secret_hex = secret.hex()
+            record.eth_claim_raw = None
             record.status = "complete"
+            self._clear_settle(record)
             record.note("eth claimed")
             self.store.save(record)
             return record
         if info.status == "pending":
-            # Create tx not yet at confirmation depth; wait, do not act.
-            return record
+            if self.qsc.height() >= int(record.qsc_refund_height):
+                return self._flag_settle(
+                    record, "needs_attention",
+                    "QSC lock is still pending confirmation at the "
+                    "refund height; will keep checking")
+            return self._normal_wait(record)
+        if info.status == "open" and \
+                self.qsc.height() < int(record.qsc_refund_height):
+            # Delayed gas top-up (M7): pay it now that the claim
+            # window is open and both legs verified open inside.
+            record = self._maker_qsc_topup(record)
+            return self._normal_wait(record)
         if info.status in ("open", "unknown") and \
                 self.qsc.height() >= int(record.qsc_refund_height):
             if info.status == "open":
-                tx = self.qsc.refund_lock(self.qsc_key, record.qsc_lock_tx,
-                                          record.qsc_lock_record_b64)
+                try:
+                    tx = self.qsc.refund_lock(
+                        self.qsc_key, record.qsc_lock_tx,
+                        record.qsc_lock_record_b64)
+                except Exception:
+                    return self._flag_settle(
+                        record, "needs_attention",
+                        "QSC refund at refund height failed; "
+                        "will retry")
                 record.qsc_refund_tx = tx
                 record.status = "refunded"
+                self._clear_settle(record)
                 record.note("qsc refunded")
+                self.store.save(record)
+                return record
+            # unknown at refund height: never silent forever. Flag,
+            # retry the status read each poll, and periodically probe
+            # with a refund (the node rejects it if the lock was in
+            # fact claimed/refunded; it succeeds if the lock is open
+            # but the index is broken). A fetchable create tx proves
+            # the lock exists and justifies probing immediately.
+            record = self._flag_settle(
+                record, "unknown_at_refund",
+                "QSC lock status is unknown at the refund height; "
+                "retrying status reads and refund recovery")
+            threshold = max(1, int(getattr(
+                self.cfg, "stuck_settle_max_attempts", 5) or 5))
+            probe = record.settle_attempts % threshold == 0
+            if not probe and record.settle_attempts == 1:
+                fetch = getattr(self.qsc, "fetch_create_lock", None)
+                if fetch is not None:
+                    try:
+                        probe = fetch(record.qsc_lock_tx) is not None
+                    except Exception:
+                        probe = False
+            if probe:
+                try:
+                    tx = self.qsc.refund_lock(
+                        self.qsc_key, record.qsc_lock_tx,
+                        record.qsc_lock_record_b64)
+                except Exception:
+                    return self._flag_settle(
+                        record, "unknown_at_refund",
+                        "QSC lock status is unknown at the refund "
+                        "height and a refund probe was rejected; "
+                        "escalated, manual review may be needed",
+                        count_attempt=False)
+                record.qsc_refund_tx = tx
+                record.status = "refunded"
+                self._clear_settle(record)
+                record.note("qsc refunded after unknown status")
                 self.store.save(record)
             return record
         if info.status == "refunded":
+            depth = getattr(info, "confirmations", None)
+            need = max(1, int(self.cfg.qsc_confirmations))
+            if depth is not None and int(depth) < need:
+                return self._pending_confirmation(
+                    record,
+                    f"QSC refund has {depth} of {need} "
+                    "confirmations; waiting for depth")
             record.status = "refunded"
+            self._clear_settle(record)
             self.store.save(record)
-        return record
+            return record
+        if info.status == "unknown":
+            return self._flag_settle(
+                record, "needs_attention",
+                "QSC lock status is unknown; will keep retrying")
+        return self._normal_wait(record)
 
     # ---- direction B: QSC -> ETH, taker (secret holder) -------------
     def taker_lock_qsc(self, amount_qsc_shor: int, amount_eth_wei: int,
@@ -995,6 +1717,13 @@ class SwapEngine:
             secret_hex = ""
             h_eth = bytes.fromhex(hashes[0])
             h_qsc = bytes.fromhex(hashes[1])
+            # Server-authoritative: in the SHA-256 regime a mismatched
+            # client-supplied pair is refused here, before the taker
+            # locks anything, whatever the browser computed. Below
+            # activation this only checks hash lengths; the webapp's
+            # mainnet trusted-hash-link guard decides acceptance.
+            self._verify_hash_link(h_eth.hex(), h_qsc.hex(),
+                                   trusted=True)
         from .crypto import plan_timeouts_qsc_to_eth
         plan = plan_timeouts_qsc_to_eth(self.clock(), height, self.cfg)
         record = SwapRecord(
@@ -1069,28 +1798,92 @@ class SwapEngine:
             bytes.fromhex(taker_pk), taker_scheme, qsc_lock_tx,
             qsc_record_b64, secret)
 
-    def _qsc_tx_confirmed(self, tx_hash: str) -> bool:
-        get_tx = getattr(self.qsc, "get_transaction", None)
-        if tx_hash and get_tx is not None:
-            try:
-                return int(get_tx(tx_hash).confirmations) >= 1
-            except Exception:
-                return False
-        return False
+    def _mark_qsc_settle(self, record: SwapRecord, tx_hash: str,
+                         kind: str) -> SwapRecord:
+        """Mark a browser QSC claim/refund only after verification.
+
+        Checks (M3): the tx contents are this lock's claim/refund
+        signed by the taker with the canonical record (and, for a
+        claim, a secret matching the hashlock), its block respects
+        the unlock/refund heights, and it has reached the configured
+        confirmation depth. A verified but shallow/index-lagging tx
+        is recorded as pending_confirmation, never complete/refunded
+        on the strength of an arbitrary confirmed tx hash.
+        """
+        tx_field = "qsc_claim_tx" if kind == "claim" else "qsc_refund_tx"
+        terminal = "complete" if kind == "claim" else "refunded"
+        if record.status == terminal and getattr(record, tx_field):
+            if getattr(record, tx_field).lower() == str(tx_hash).lower():
+                return record
+            raise SwapError(f"QSC swap is already {terminal}")
+        if not record.qsc_lock_tx or not record.qsc_lock_record_b64:
+            raise SwapError("QSC lock is not recorded yet")
+        checker = getattr(self.qsc, "check_settle_tx", None)
+        if checker is None:
+            raise SwapError(
+                "QSC adapter cannot verify settle transaction "
+                "contents; refusing to mark the swap settled")
+        try:
+            info_tx = checker(tx_hash, record.qsc_lock_tx,
+                              record.qsc_lock_record_b64, kind,
+                              record.taker_qsc)
+        except Exception as exc:
+            raise SwapError(
+                f"QSC {kind} transaction does not match this swap: {exc}")
+        if not isinstance(info_tx, dict):
+            info_tx = {}
+        lock = decode_lock_record(record.qsc_lock_record_b64)
+        block = int(info_tx.get("block_number") or 0)
+        info = self.qsc.lock_status(record.qsc_lock_tx, from_height=1,
+                                    record_b64=record.qsc_lock_record_b64)
+        if not block:
+            block = int(getattr(info, "block_number", 0) or 0)
+        if block:
+            if kind == "claim" and not (
+                    int(lock.unlock_height) <= block
+                    < int(lock.refund_height)):
+                raise SwapError(
+                    "QSC claim was mined outside the claim window "
+                    f"(block {block}, window {lock.unlock_height}-"
+                    f"{lock.refund_height})")
+            if kind == "refund" and block < int(lock.refund_height):
+                raise SwapError(
+                    "QSC refund was mined before the refund height "
+                    f"(block {block} < {lock.refund_height})")
+        depths = [int(info_tx["confirmations"])] \
+            if info_tx.get("confirmations") is not None else []
+        want_status = "claimed" if kind == "claim" else "refunded"
+        if info.status == want_status and \
+                getattr(info, "confirmations", None) is not None:
+            depths.append(int(info.confirmations))
+        need = max(1, int(self.cfg.qsc_confirmations))
+        if not depths and need > 1:
+            raise SwapError(
+                "QSC settle confirmation depth is unknown; refusing "
+                "to mark the swap settled")
+        depth = min(depths) if depths else 1
+        setattr(record, tx_field, tx_hash)
+        if depth < need:
+            return self._pending_confirmation(
+                record,
+                f"QSC {kind} has {depth} of {need} confirmations; "
+                "waiting for confirmation depth before marking "
+                f"the swap {terminal}")
+        if info.status not in (want_status, "open", "pending",
+                               "unknown"):
+            raise SwapError(
+                f"QSC lock is {info.status}, not {want_status}")
+        # Deep, content-verified tx: accept even if the address
+        # index still lags behind it (info.status open/unknown).
+        record.status = terminal
+        self._clear_settle(record)
+        record.note("qsc claimed" if kind == "claim" else "qsc refunded")
+        self.store.save(record)
+        return record
 
     def taker_mark_qsc_claim(self, record: SwapRecord,
                              tx_hash: str) -> SwapRecord:
-        info = self.qsc.lock_status(record.qsc_lock_tx, from_height=1,
-                                    record_b64=record.qsc_lock_record_b64)
-        # The node address index can lag behind a new block. The claim tx
-        # is already confirmed, so record it and let the maker settle.
-        if info.status != "claimed" and not self._qsc_tx_confirmed(tx_hash):
-            raise SwapError(f"QSC lock is {info.status}, not claimed")
-        record.qsc_claim_tx = tx_hash
-        record.status = "complete"
-        record.note("qsc claimed")
-        self.store.save(record)
-        return record
+        return self._mark_qsc_settle(record, tx_hash, "claim")
 
     def taker_prepare_qsc_refund(self, record: SwapRecord, taker_pk: str,
                                  taker_scheme: str) -> dict:
@@ -1107,18 +1900,10 @@ class SwapEngine:
 
     def taker_mark_qsc_refund(self, record: SwapRecord,
                               tx_hash: str) -> SwapRecord:
-        info = self.qsc.lock_status(record.qsc_lock_tx, from_height=1,
-                                    record_b64=record.qsc_lock_record_b64)
-        # The node address index can lag behind a new block.
-        if info.status != "refunded" and not self._qsc_tx_confirmed(tx_hash):
-            raise SwapError(f"QSC lock is {info.status}, not refunded")
-        record.qsc_refund_tx = tx_hash
-        record.status = "refunded"
-        record.note("qsc refunded")
-        self.store.save(record)
-        return record
+        return self._mark_qsc_settle(record, tx_hash, "refund")
 
     def taker_claim_eth(self, record: SwapRecord) -> SwapRecord:
+        self._restore_garden_entry(record)
         swap = self._eth_get_swap(record.hash_eth_hex, record.eth_lock_tx)
         if swap.status == "claimed":
             record.status = "complete"
@@ -1170,7 +1955,8 @@ class SwapEngine:
                        amount_qsc_shor: int, qsc_lock_tx: str,
                        qsc_record_b64: str, t2_seconds: int | None = None,
                        eth_token=None, trusted_hash_link: bool = False,
-                       expected_rate=None) -> SwapRecord:
+                       expected_rate=None,
+                       auto_accept: bool = False) -> SwapRecord:
         """Accept direction B idempotently: never lock the ETH leg twice.
 
         A retry/double-accept for the same hashlock returns the existing
@@ -1181,12 +1967,16 @@ class SwapEngine:
             return self._maker_lock_eth(
                 hash_eth_hex, hash_qsc_hex, taker_eth, taker_qsc,
                 amount_eth_wei, amount_qsc_shor, qsc_lock_tx, qsc_record_b64,
-                t2_seconds, eth_token, trusted_hash_link, expected_rate)
+                t2_seconds, eth_token, trusted_hash_link, expected_rate,
+                auto_accept)
 
     def _maker_lock_eth(self, hash_eth_hex, hash_qsc_hex, taker_eth,
                         taker_qsc, amount_eth_wei, amount_qsc_shor,
                         qsc_lock_tx, qsc_record_b64, t2_seconds, eth_token,
-                        trusted_hash_link, expected_rate) -> SwapRecord:
+                        trusted_hash_link, expected_rate,
+                        auto_accept=False) -> SwapRecord:
+        self._check_qsc_address(taker_qsc, "taker QSC address")
+        self._check_eth_address(taker_eth, "taker ETH address")
         token = _norm_token(eth_token)
         existing = self._load_existing(hash_eth_hex)
         if existing is not None:
@@ -1199,6 +1989,7 @@ class SwapEngine:
                     "swap already accepted against a different QSC lock; "
                     "refusing to lock again")
             if existing.eth_lock_tx and not existing.eth_lock_raw:
+                self._release_reservation({'swap_id': existing.id})
                 return existing
         symbol, _label, decimals, _min = self._asset(token)
         self._check_amounts(amount_eth_wei, amount_qsc_shor, token)
@@ -1258,6 +2049,7 @@ class SwapEngine:
             record.eth_lock_raw = None
             record.note("eth lock found on chain")
             self.store.save(record)
+            self._release_reservation({'swap_id': record.id})
             return record
         if existing is not None and existing.eth_lock_raw:
             raise SwapError(
@@ -1266,6 +2058,7 @@ class SwapEngine:
         self._verify_hash_link(hash_eth_hex, hash_qsc_hex, trusted_hash_link)
         self._check_rate(amount_eth_wei, amount_qsc_shor, decimals,
                          expected_rate)
+        self._check_maker_caps(amount_eth_wei, amount_qsc_shor, token)
         info = self.qsc.lock_status(qsc_lock_tx, from_height=1,
                                     record_b64=qsc_record_b64)
         # H1: never lock the ETH counterleg against a QSC lock a reorg
@@ -1275,7 +2068,15 @@ class SwapEngine:
             info, "locking the ETH counterleg")
         if info.status != "open":
             raise SwapError(f"QSC lock is {info.status}, not open")
+        # M7 griefing controls for a new lock (recovery above exempt).
+        self._check_auto_accept(auto_accept)
+        self._check_per_user_open(taker_eth, taker_qsc, hash_eth_hex)
         t2 = int(t2_seconds or self.cfg.t2_seconds)
+        try:
+            check_timelock_caps(self.cfg, 2 * t2, t2)
+        except ValueError as exc:
+            raise SwapError(str(exc))
+        self._check_qsc_lock_age(lock, t2)
         eth_timeout = int(self.clock()) + t2
         if int(lock.refund_height) <= self.qsc.height():
             raise SwapError("QSC lock already at refund height")
@@ -1311,32 +2112,49 @@ class SwapEngine:
                 eth_asset=symbol, eth_decimals=decimals)
         record.qsc_lock_tx = qsc_lock_tx
         record.qsc_lock_record_b64 = qsc_record_b64
-        self.store.save(record)
+        # M6: atomically reserve the ETH/token inventory (see
+        # direction A). Kept until TTL on an unconfirmed submission.
+        asset = f"eth:{token.lower()}"
+        if self._accept_expiry():
+            record.accept_expires_at = int(self.clock()) + \
+                self._accept_expiry()
+        reservation = self._acquire_reservation(
+            record.id, asset, int(amount_eth_wei),
+            self._maker_balance(asset, token),
+            owner_eth=taker_eth, owner_qsc=taker_qsc)
         try:
-            if token.lower() == NATIVE_TOKEN:
-                tx = self.eth.lock_native(self.eth_key, hash_eth_hex, taker_eth,
-                                          amount_eth_wei, eth_timeout)
-            else:
-                tx = self.eth.lock_token(self.eth_key, hash_eth_hex, taker_eth,
-                                         token, amount_eth_wei, eth_timeout)
-        except EthTxError as exc:
-            if exc.purpose == "lock" and exc.tx_hash:
-                record.eth_lock_tx = exc.tx_hash
-                record.eth_lock_raw = exc.raw_hex
-                record.note("eth lock submission unconfirmed")
-            else:
+            self.store.save(record)
+            try:
+                if token.lower() == NATIVE_TOKEN:
+                    tx = self.eth.lock_native(
+                        self.eth_key, hash_eth_hex, taker_eth,
+                        amount_eth_wei, eth_timeout)
+                else:
+                    tx = self.eth.lock_token(
+                        self.eth_key, hash_eth_hex, taker_eth,
+                        token, amount_eth_wei, eth_timeout)
+            except EthTxError as exc:
+                if exc.purpose == "lock" and exc.tx_hash:
+                    reservation["keep"] = True
+                    record.eth_lock_tx = exc.tx_hash
+                    record.eth_lock_raw = exc.raw_hex
+                    record.note("eth lock submission unconfirmed")
+                else:
+                    record.note(f"eth lock failed: {exc}")
+                self.store.save(record)
+                raise
+            except Exception as exc:
                 record.note(f"eth lock failed: {exc}")
+                self.store.save(record)
+                raise
+            record.eth_lock_tx = tx
+            record.eth_lock_raw = None
+            self._sync_garden_terms(record)
+            record.note("eth locked")
             self.store.save(record)
-            raise
-        except Exception as exc:
-            record.note(f"eth lock failed: {exc}")
-            self.store.save(record)
-            raise
-        record.eth_lock_tx = tx
-        record.eth_lock_raw = None
-        record.note("eth locked")
-        self.store.save(record)
-        return record
+            return record
+        finally:
+            self._release_reservation(reservation)
 
     def maker_mark_eth_lock(self, record: SwapRecord,
                             tx_hash: str) -> SwapRecord:
@@ -1358,61 +2176,232 @@ class SwapEngine:
             raise SwapError("ETH lock amount mismatch")
         record.eth_lock_tx = tx_hash
         record.eth_lock_raw = None
+        self._sync_eth_anchor(record, swap)
         record.note("eth locked")
         self.store.save(record)
         return record
 
     def maker_settle_b(self, record: SwapRecord) -> SwapRecord:
+        """Settle direction B, surfacing stuck states (M4).
+
+        See maker_settle_a: claimed-without-secret, unknown locks
+        and failed claims/refunds set a visible alert and stay
+        non-terminal for worker retry/recovery instead of silently
+        falling through forever.
+        """
+        if record.status in ("complete", "refunded"):
+            return record
+        self._restore_garden_entry(record)
+        try:
+            return self._maker_settle_b(record)
+        except Exception as exc:
+            log.warning("maker settle B %s failed: %s",
+                        record.id[:12], exc)
+            return self._flag_settle(
+                record, "needs_attention",
+                f"maker settlement could not progress "
+                f"({type(exc).__name__}); will retry")
+
+    def _maker_settle_b(self, record: SwapRecord) -> SwapRecord:
         swap = self.eth.get_swap(record.hash_eth_hex)
         if swap.status == "pending":
             # Maker ETH lock not yet at confirmation depth; wait rather
             # than refunding or settling against a reorg-able lock.
-            return record
+            if int(self.clock()) >= int(record.eth_timeout or 0) and \
+                    int(record.eth_timeout or 0) > 0:
+                return self._flag_settle(
+                    record, "needs_attention",
+                    "ETH lock is still pending confirmation past "
+                    "its timeout; will keep checking")
+            return self._normal_wait(record)
         if swap.status == "claimed":
+            secret_hex = None
             if swap.preimage and int(swap.preimage, 16) != 0:
-                secret = bytes.fromhex(swap.preimage.removeprefix("0x"))
-                record.secret_hex = secret.hex()
-                info = self.qsc.lock_status(record.qsc_lock_tx, from_height=1,
-                                            record_b64=record.qsc_lock_record_b64)
-                if info.status == "claimed":
-                    record.status = "complete"
-                    self.store.save(record)
-                    return record
-                if info.status == "refunded":
-                    record.status = "refunded"
-                    record.note("qsc lock was already refunded")
-                    self.store.save(record)
-                    return record
-                if info.status == "pending":
-                    return record
-                if info.status != "open":
-                    raise SwapError(f"QSC lock is {info.status}, cannot claim")
-                lock = decode_lock_record(record.qsc_lock_record_b64)
-                height = self.qsc.height()
-                if height < int(lock.unlock_height):
-                    # Too early: the node would reject the claim. Try again on
-                    # a later poll once the QSC claim window opens.
-                    return record
-                if height >= int(lock.refund_height):
-                    record.status = "refunded"
-                    record.note("qsc claim window closed before claim")
-                    self.store.save(record)
-                    return record
-                tx = self.qsc.claim_lock(self.qsc_key, record.qsc_lock_tx,
-                                         record.qsc_lock_record_b64, secret)
-                record.qsc_claim_tx = tx
+                secret_hex = swap.preimage.removeprefix("0x")
+            if not secret_hex:
+                fn = getattr(self.eth, "find_claim_secret", None)
+                if fn is not None:
+                    try:
+                        secret_hex = fn(record.hash_eth_hex)
+                    except Exception:
+                        secret_hex = None
+            if not secret_hex and record.secret_hex:
+                secret_hex = record.secret_hex
+            if not secret_hex:
+                return self._flag_settle(
+                    record, "claimed_no_secret",
+                    "ETH leg is claimed but no preimage is available "
+                    "from the RPC yet; cannot claim the QSC leg, "
+                    "will keep retrying secret recovery")
+            try:
+                secret = bytes.fromhex(
+                    str(secret_hex).removeprefix("0x"))
+            except ValueError:
+                secret = b""
+            if eth_hashlock(secret) != bytes.fromhex(record.hash_eth_hex):
+                return self._flag_settle(
+                    record, "needs_attention",
+                    "revealed secret does not match the ETH hashlock; "
+                    "refusing to claim QSC, manual review needed")
+            record.secret_hex = secret.hex()
+            info = self.qsc.lock_status(
+                record.qsc_lock_tx, from_height=1,
+                record_b64=record.qsc_lock_record_b64)
+            if info.status == "claimed":
+                depth = getattr(info, "confirmations", None)
+                need = max(1, int(self.cfg.qsc_confirmations))
+                if depth is not None and int(depth) < need:
+                    return self._pending_confirmation(
+                        record,
+                        f"QSC claim has {depth} of {need} "
+                        "confirmations; waiting for depth")
                 record.status = "complete"
-                record.note("qsc claimed")
+                self._clear_settle(record)
                 self.store.save(record)
                 return record
+            if info.status == "refunded":
+                record.status = "refunded"
+                record.note("qsc lock was already refunded")
+                self.store.save(record)
+                return self._flag_settle(
+                    record, "needs_attention",
+                    "ETH leg was claimed but the QSC lock was "
+                    "already refunded; manual review needed",
+                    count_attempt=False)
+            if info.status == "pending":
+                return self._pending_confirmation(
+                    record,
+                    "QSC lock is pending confirmation depth; "
+                    "waiting before claiming")
+            if info.status == "unknown":
+                record = self._flag_settle(
+                    record, "unknown_at_refund"
+                    if self.qsc.height() >= int(record.qsc_refund_height)
+                    else "needs_attention",
+                    "QSC lock status is unknown after the ETH "
+                    "claim; retrying status reads and claim recovery")
+                threshold = max(1, int(getattr(
+                    self.cfg, "stuck_settle_max_attempts", 5) or 5))
+                if record.settle_attempts % threshold == 0 and \
+                        self.qsc.height() < int(record.qsc_refund_height):
+                    # Probe: the node rejects the claim if the lock
+                    # is not actually open; it succeeds if only the
+                    # index is broken.
+                    try:
+                        tx = self.qsc.claim_lock(
+                            self.qsc_key, record.qsc_lock_tx,
+                            record.qsc_lock_record_b64, secret)
+                    except Exception:
+                        return record
+                    record.qsc_claim_tx = tx
+                    record.status = "complete"
+                    self._clear_settle(record)
+                    record.note("qsc claimed after unknown status")
+                    self.store.save(record)
+                return record
+            if info.status != "open":
+                return self._flag_settle(
+                    record, "needs_attention",
+                    f"QSC lock is {info.status} after the ETH "
+                    "claim; manual review needed")
+            lock = decode_lock_record(record.qsc_lock_record_b64)
+            height = self.qsc.height()
+            if height < int(lock.unlock_height):
+                # Too early: the node would reject the claim. Try
+                # again on a later poll once the window opens.
+                return self._normal_wait(record)
+            if height >= int(lock.refund_height):
+                record.status = "refunded"
+                record.note("qsc claim window closed before claim")
+                self.store.save(record)
+                return self._flag_settle(
+                    record, "needs_attention",
+                    "QSC claim window closed before the maker "
+                    "could claim; manual review needed",
+                    count_attempt=False)
+            try:
+                tx = self.qsc.claim_lock(
+                    self.qsc_key, record.qsc_lock_tx,
+                    record.qsc_lock_record_b64, secret)
+            except Exception:
+                return self._flag_settle(
+                    record, "needs_attention",
+                    "QSC claim failed after the ETH reveal; "
+                    "will retry while the window is open")
+            record.qsc_claim_tx = tx
+            record.status = "complete"
+            self._clear_settle(record)
+            record.note("qsc claimed")
+            self.store.save(record)
+            return record
         if swap.status == "open" and self._eth_refund_ready(swap):
-            tx = self.eth.refund(self.eth_key, record.hash_eth_hex)
+            try:
+                tx = self.eth.refund(self.eth_key, record.hash_eth_hex)
+            except EthTxError as exc:
+                if exc.tx_hash:
+                    record.eth_refund_tx = exc.tx_hash
+                    record.eth_refund_raw = exc.raw_hex
+                return self._flag_settle(
+                    record, "needs_attention",
+                    "ETH refund submission is unconfirmed; will "
+                    "check the chain and retry")
+            except Exception:
+                return self._flag_settle(
+                    record, "needs_attention",
+                    "ETH refund at timeout failed; will retry")
             record.eth_refund_tx = tx
+            record.eth_refund_raw = None
             record.status = "refunded"
+            self._clear_settle(record)
             record.note("eth refunded")
             self.store.save(record)
             return record
         if swap.status == "refunded":
+            depth = getattr(swap, "confirmations", None)
+            need = max(1, int(self.cfg.eth_confirmations))
+            if depth is not None and int(depth) < need:
+                return self._pending_confirmation(
+                    record,
+                    f"ETH refund has {depth} of {need} "
+                    "confirmations; waiting for depth")
             record.status = "refunded"
+            self._clear_settle(record)
             self.store.save(record)
-        return record
+            return record
+        if swap.status in ("none", "unknown"):
+            # A recorded maker lock that reads as none/unknown is a
+            # stuck state, not a silent wait: flag it, try to find
+            # the lock tx, and periodically probe a refund after the
+            # timeout (rejected on chain if there is nothing to
+            # refund or it was already settled).
+            record = self._flag_settle(
+                record, "needs_attention",
+                f"ETH leg reads as {swap.status} although a maker "
+                "lock was recorded; retrying lock recovery")
+            finder = getattr(self.eth, "find_lock_tx", None)
+            if finder is not None:
+                try:
+                    found_tx = finder(record.hash_eth_hex)
+                except Exception:
+                    found_tx = None
+                if found_tx and not record.eth_lock_tx:
+                    record.eth_lock_tx = found_tx
+                    record.note("eth lock found on chain")
+                    self.store.save(record)
+            threshold = max(1, int(getattr(
+                self.cfg, "stuck_settle_max_attempts", 5) or 5))
+            if record.settle_attempts % threshold == 0 and \
+                    int(record.eth_timeout or 0) and \
+                    int(self.clock()) >= int(record.eth_timeout):
+                try:
+                    tx = self.eth.refund(self.eth_key,
+                                         record.hash_eth_hex)
+                except Exception:
+                    return record
+                record.eth_refund_tx = tx
+                record.status = "refunded"
+                self._clear_settle(record)
+                record.note("eth refunded after unknown status")
+                self.store.save(record)
+            return record
+        return self._normal_wait(record)
