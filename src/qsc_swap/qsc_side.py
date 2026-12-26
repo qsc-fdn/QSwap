@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import threading
 import time
@@ -28,7 +29,9 @@ from qsc.crypto.address import (address_from_pk, address_from_string,
 from qsc.crypto.slhdsa import SCHEMES, KeyPair, scheme_id
 from qsc.generated import qsc_pb2, qsc_pb2_grpc
 
-from .crypto import qsc_secret_hash
+from .crypto import keccak512_bytes, qsc_secret_hash, sha256_bytes
+
+log = logging.getLogger(__name__)
 
 # Size bound for one taker ClaimTimelock tx. The largest supported signature
 # scheme (SLH-DSA-SHA2-256s) has a 29,792-byte signature.
@@ -182,7 +185,14 @@ class QscChain:
 
     def __init__(self, target: str, keccak512_height: int = 0,
                  confirmations: int = 1, timeout: float = 20.0,
-                 nonce_path=None):
+                 nonce_path=None, expected_network_id: str = "",
+                 expected_genesis_hash: str = "",
+                 expected_chain_id: str = "",
+                 require_chain_pin: bool = False,
+                 tls: bool = False, tls_ca_file: str = "",
+                 tls_server_name: str = "",
+                 allow_insecure_grpc: bool = False,
+                 production: bool = False):
         node_fork = int(pos.KECCAK512_ACTIVATION_HEIGHT)
         if int(keccak512_height) != node_fork:
             raise ValueError(
@@ -193,7 +203,48 @@ class QscChain:
         self.keccak512_height = node_fork
         self.confirmations = int(confirmations)
         self.timeout = timeout
-        self._channel = grpc.insecure_channel(target)
+        # H5 pins / transport. A production profile refuses plain
+        # gRPC unless the operator explicitly allows it (same-host or
+        # private-network node); otherwise a MITM node endpoint can
+        # lie about locks and sees claim secrets in relayed txs.
+        self.expected_network_id = str(expected_network_id or "")
+        self.expected_genesis_hash = str(
+            expected_genesis_hash or "").strip().lower().removeprefix("0x")
+        self.expected_chain_id = str(
+            expected_chain_id or "").strip().lower().removeprefix("0x")
+        self.require_chain_pin = bool(require_chain_pin)
+        self.tls = bool(tls)
+        self.production = bool(production)
+        if self.production and not self.tls and not allow_insecure_grpc:
+            raise ValueError(
+                "mainnet QSC gRPC is not encrypted: set "
+                "qsc_grpc_tls=true (with qsc_grpc_tls_ca_file if the "
+                "node uses a private CA) in the network config, or "
+                "explicitly set qsc_allow_insecure_grpc=true only "
+                "for a node on the same host / trusted private "
+                "network. Refusing to start with plain gRPC.")
+        if self.production and not self.tls:
+            log.warning(
+                "*** WARNING: mainnet QSC gRPC is INSECURE "
+                "(qsc_allow_insecure_grpc=true): the node endpoint "
+                "can lie about chain state and sees claim secrets. "
+                "Only safe for a same-host/trusted-network node. ***")
+        if self.tls:
+            root_certs = None
+            if tls_ca_file:
+                root_certs = Path(tls_ca_file).read_bytes()
+            credentials = grpc.ssl_channel_credentials(
+                root_certificates=root_certs)
+            options = []
+            if tls_server_name:
+                options.append(
+                    ("grpc.ssl_target_name_override", tls_server_name))
+            self._channel = grpc.secure_channel(
+                target, credentials, options=options or None)
+        else:
+            self._channel = grpc.insecure_channel(target)
+        self._pin_checked = False
+        self._pin_lock = threading.Lock()
         self._stub = qsc_pb2_grpc.PublicAPIStub(self._channel)
         self._chain_id: bytes | None = None
         self._last_nonce: dict[bytes, int] = {}
@@ -226,9 +277,76 @@ class QscChain:
                     raise
                 time.sleep(0.3 * (attempt + 1))
 
-    def node_info(self):
+    def _raw_node_info(self):
         return self._rpc(self._stub.GetNodeState,
                          qsc_pb2.GetNodeStateReq()).info
+
+    def _ensure_chain_pinned(self) -> None:
+        """Verify configured genesis/network/chain pins (H5).
+
+        Runs once, before any node answer is trusted, when a pin is
+        configured or required. With no pin and no requirement
+        (devnet/sepolia defaults) this is a no-op and chain_id()
+        keeps its previous node-derived behaviour.
+        """
+        if self._pin_checked:
+            return
+        pinned = (self.expected_network_id
+                  or self.expected_genesis_hash
+                  or self.expected_chain_id)
+        if not pinned and not self.require_chain_pin:
+            self._pin_checked = True
+            return
+        with self._pin_lock:
+            if self._pin_checked:
+                return
+            if not pinned:
+                raise RuntimeError(
+                    "QSC chain identity is not pinned in config "
+                    "(qsc_expected_network_id / "
+                    "qsc_expected_genesis_hash / "
+                    "qsc_expected_chain_id); refusing to trust a "
+                    "mainnet node whose genesis was never pinned. "
+                    "Fill at least one pin from a trusted source.")
+            info = self._raw_node_info()
+            block = self._rpc(
+                self._stub.GetBlockByNumber,
+                qsc_pb2.GetBlockByNumberReq(block_number=0)).block
+            network_id = getattr(info, "network_id", b"") or b""
+            network_text = (network_id if isinstance(network_id, str)
+                            else bytes(network_id).decode(
+                                "utf-8", "replace"))
+            genesis_hash = bytes(block.header.hash_header)
+            prev = (network_id.encode()
+                    if isinstance(network_id, str)
+                    else bytes(network_id))
+            if not prev:
+                prev = bytes(block.header.hash_header_prev)
+            chain_id = prev + genesis_hash
+            if self.expected_network_id and \
+                    network_text != self.expected_network_id:
+                raise RuntimeError(
+                    "QSC node network_id mismatch: config pins "
+                    f"{self.expected_network_id!r}, node reports "
+                    f"{network_text!r}; refusing to trust it")
+            if self.expected_genesis_hash and \
+                    genesis_hash.hex() != self.expected_genesis_hash:
+                raise RuntimeError(
+                    "QSC genesis hash mismatch: config pins "
+                    f"{self.expected_genesis_hash}, node reports "
+                    f"{genesis_hash.hex()}; refusing to trust it")
+            if self.expected_chain_id and \
+                    chain_id.hex() != self.expected_chain_id:
+                raise RuntimeError(
+                    "QSC chain id mismatch: config pins "
+                    f"{self.expected_chain_id}, node reports "
+                    f"{chain_id.hex()}; refusing to trust it")
+            self._chain_id = chain_id
+            self._pin_checked = True
+
+    def node_info(self):
+        self._ensure_chain_pinned()
+        return self._raw_node_info()
 
     def height(self) -> int:
         return int(self.node_info().block_height)
@@ -241,11 +359,15 @@ class QscChain:
         return max(0, self.base_fee() * TAKER_CLAIM_TX_BYTES)
 
     def chain_id(self) -> bytes:
+        self._ensure_chain_pinned()
         if self._chain_id is None:
             # Same rule as qsc.core.chainid: network id (genesis prev hash from
             # config) + genesis block hash. The node reports the config value as
             # network_id; the genesis block field can differ on a devnet.
-            info = self.node_info()
+            # When a pin is configured _ensure_chain_pinned has already
+            # verified this value against it; unpinned profiles derive
+            # it from the node as before.
+            info = self._raw_node_info()
             block = self._rpc(
                 self._stub.GetBlockByNumber,
                 qsc_pb2.GetBlockByNumberReq(block_number=0)).block
@@ -258,6 +380,7 @@ class QscChain:
         return self._chain_id
 
     def address_state(self, address: bytes):
+        self._ensure_chain_pinned()
         return self._rpc(
             self._stub.GetAddressState,
             qsc_pb2.GetAddressStateReq(address=bytes(address))).state
@@ -405,14 +528,20 @@ class QscChain:
             fee = needed
         tx.pbdata.signature = b""
         tx = _fresh_tx(tx)
-        return tx, tx.get_signable_hash(chain_id)
+        return tx, tx.get_signable_hash(chain_id), chain_id
 
     @staticmethod
-    def _request(tx, signable) -> dict:
+    def _request(tx, signable, chain_id=b"") -> dict:
+        # H8: chain_id lets the browser recompute the signable hash
+        # from the decoded transaction and refuse to sign a hash that
+        # does not commit to exactly that transaction. A wrong
+        # chain_id only makes the signature invalid on the real
+        # chain; it cannot redirect the signed payload.
         return {
             "tx": base64.b64encode(
                 tx.pbdata.SerializeToString()).decode("ascii"),
             "hash": signable.hex(),
+            "chain_id": bytes(chain_id).hex(),
             "nonce": int(tx.nonce),
             "fee": int(tx.fee),
             "size": int(tx.size),
@@ -422,11 +551,11 @@ class QscChain:
                             amount: int, unlock_height: int,
                             refund_height: int, secret_hash: bytes,
                             fee: int = 0) -> dict:
-        tx, signable = self._prepare(
+        tx, signable, chain_id = self._prepare(
             lambda k, f: _build_create(k, beneficiary, amount, unlock_height,
                                        refund_height, secret_hash, f),
             pk, scheme, fee)
-        return self._request(tx, signable)
+        return self._request(tx, signable, chain_id)
 
     def prepare_claim_lock(self, pk: bytes, scheme: str, lock_id_hex: str,
                            record_b64: str, secret: bytes,
@@ -434,20 +563,20 @@ class QscChain:
         record = qsc_pb2.TimelockRecord()
         record.ParseFromString(base64.b64decode(record_b64))
         lock_id = bytes.fromhex(lock_id_hex)
-        tx, signable = self._prepare(
+        tx, signable, chain_id = self._prepare(
             lambda k, f: _build_claim(k, lock_id, record, secret, f),
             pk, scheme, fee)
-        return self._request(tx, signable)
+        return self._request(tx, signable, chain_id)
 
     def prepare_refund_lock(self, pk: bytes, scheme: str, lock_id_hex: str,
                             record_b64: str, fee: int = 0) -> dict:
         record = qsc_pb2.TimelockRecord()
         record.ParseFromString(base64.b64decode(record_b64))
         lock_id = bytes.fromhex(lock_id_hex)
-        tx, signable = self._prepare(
+        tx, signable, chain_id = self._prepare(
             lambda k, f: _build_refund(k, lock_id, record, f),
             pk, scheme, fee)
-        return self._request(tx, signable)
+        return self._request(tx, signable, chain_id)
 
     def submit_signed(self, tx_b64: str, signature_hex: str,
                       confirmations: int | None = None
@@ -483,6 +612,7 @@ class QscChain:
         Returns (lock_id_hex, record_b64) or None. Used to recover a QSC lock
         that landed on chain after its reply was lost.
         """
+        self._ensure_chain_pinned()
         try:
             for item in self._address_txs(bytes(sender)):
                 tx = Transaction.from_pbdata(item.tx)
@@ -656,9 +786,95 @@ class QscChain:
 
     # ---- reads ------------------------------------------------------
     def get_transaction(self, txhash_hex: str):
+        self._ensure_chain_pinned()
         return self._rpc(
             self._stub.GetTransaction,
             qsc_pb2.GetTransactionReq(tx_hash=bytes.fromhex(txhash_hex)))
+
+    def check_settle_tx(self, tx_hash: str, lock_id_hex: str,
+                        record_b64: str, kind: str,
+                        expected_from_hex: str) -> dict:
+        """Verify a QSC claim/refund tx's contents (M3), or raise.
+
+        The tx must be mined, be a claim_timelock/refund_timelock for
+        exactly this lock, be signed by the expected party
+        (beneficiary for a claim, sender for a refund), embed a lock
+        record identical to the canonical one, and (claim) carry a
+        secret hashing to the lock's secret_hash. Returns
+        confirmations/block_number/secret_hex; depth is reported for
+        the engine to enforce, not enforced here.
+        """
+        try:
+            lock_id = bytes.fromhex(str(lock_id_hex).strip().lower())
+            expected_from = bytes.fromhex(
+                str(expected_from_hex).strip().lower())
+        except (ValueError, TypeError):
+            raise ValueError("invalid QSC lock or address")
+        record = decode_lock_record(record_b64)
+        if bytes(record.timelock) != lock_id:
+            raise ValueError("QSC lock record does not match the lock id")
+        resp = self.get_transaction(tx_hash)
+        pb_tx = getattr(resp, "tx", None)
+        if pb_tx is None or not bytes(
+                getattr(pb_tx, "transaction_hash", b"") or b""):
+            raise ValueError("QSC settle transaction not found")
+        if bytes(pb_tx.transaction_hash).hex() != \
+                str(tx_hash).strip().lower().removeprefix("0x"):
+            raise ValueError("QSC settle transaction hash does not match")
+        tx = Transaction.from_pbdata(pb_tx)
+        want_type = "claim_timelock" if kind == "claim" \
+            else "refund_timelock"
+        if getattr(tx, "type", None) != want_type:
+            raise ValueError(f"QSC transaction is not a {kind}")
+        if bytes(tx.timelock_id) != lock_id:
+            raise ValueError("QSC settle transaction is for another lock")
+        if bytes(tx.addr_from) != expected_from:
+            raise ValueError("QSC settle transaction sender does not match")
+        embedded = tx.record
+        for field in ("timelock", "sender", "beneficiary", "escrow",
+                      "secret_hash"):
+            if bytes(getattr(embedded, field)) != \
+                    bytes(getattr(record, field)):
+                raise ValueError(
+                    f"QSC settle transaction record {field} mismatch")
+        for field in ("amount", "unlock_height", "refund_height"):
+            if int(getattr(embedded, field)) != int(getattr(record, field)):
+                raise ValueError(
+                    f"QSC settle transaction record {field} mismatch")
+        secret_hex = None
+        if kind == "claim":
+            secret = bytes(tx.secret)
+            want_hash = bytes(record.secret_hash)
+            actual = (sha256_bytes(secret) if len(want_hash) == 32
+                      else keccak512_bytes(secret))
+            if not secret or actual != want_hash:
+                raise ValueError(
+                    "QSC claim secret does not match the lock hashlock")
+            secret_hex = secret.hex()
+        return {
+            "confirmations": int(getattr(resp, "confirmations", 0) or 0),
+            "block_number": int(getattr(resp, "block_number", 0) or 0),
+            "secret_hex": secret_hex,
+        }
+
+    def spend_secret(self, tx_hash: str,
+                     lock_id_hex: str) -> str | None:
+        """Secret revealed by a claim tx, or None (M4 recovery)."""
+        try:
+            resp = self.get_transaction(tx_hash)
+            pb_tx = getattr(resp, "tx", None)
+            if pb_tx is None:
+                return None
+            tx = Transaction.from_pbdata(pb_tx)
+            if getattr(tx, "type", None) != "claim_timelock":
+                return None
+            if bytes(tx.timelock_id).hex() != \
+                    str(lock_id_hex).strip().lower():
+                return None
+            secret = bytes(tx.secret)
+            return secret.hex() if secret else None
+        except Exception:
+            return None
 
     def wait_tx(self, txhash_hex: str, timeout: float = 900.0,
                 poll: float = 1.0,
@@ -787,6 +1003,7 @@ class QscChain:
         confirmation depth; shallower is "pending" (H1), so no caller
         locks a counterleg or reveals a secret against a reorg-able lock.
         """
+        self._ensure_chain_pinned()
         key = lock_id_hex.lower()
         with self._cache_lock:
             cached = self._status_cache.get(key)
@@ -838,6 +1055,28 @@ class QscChain:
             self._scan_next[key] = tip + 1
         return QscLockInfo("open", int(create.block_number),
                            confirmations=create_depth)
+
+
+def build_qsc_chain(cfg, nonce_path=None) -> QscChain:
+    """QscChain from a network profile, with H5 pins/TLS applied."""
+    production = bool(getattr(cfg, "production", False)) or \
+        str(getattr(cfg, "name", "")).lower() == "mainnet" or \
+        int(getattr(cfg, "eth_chain_id", 0) or 0) == 1
+    return QscChain(
+        cfg.qsc_node, cfg.qsc_keccak512_height, cfg.qsc_confirmations,
+        nonce_path=nonce_path,
+        expected_network_id=getattr(cfg, "qsc_expected_network_id", ""),
+        expected_genesis_hash=getattr(
+            cfg, "qsc_expected_genesis_hash", ""),
+        expected_chain_id=getattr(cfg, "qsc_expected_chain_id", ""),
+        require_chain_pin=bool(
+            getattr(cfg, "require_qsc_chain_pin", False)),
+        tls=bool(getattr(cfg, "qsc_grpc_tls", False)),
+        tls_ca_file=getattr(cfg, "qsc_grpc_tls_ca_file", ""),
+        tls_server_name=getattr(cfg, "qsc_grpc_tls_server_name", ""),
+        allow_insecure_grpc=bool(
+            getattr(cfg, "qsc_allow_insecure_grpc", False)),
+        production=production)
 
 
 def decode_lock_record(record_b64: str) -> qsc_pb2.TimelockRecord:

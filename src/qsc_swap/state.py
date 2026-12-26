@@ -50,6 +50,18 @@ class SwapRecord:
     gas_topup_tx: str | None = None
     gas_topup_skipped: bool = False
     qsc_lock_unconfirmed: bool = False
+    # M4 stuck-settlement surfacing. settle_state is one of "",
+    # "pending_confirmation", "needs_attention",
+    # "unknown_at_refund", "claimed_no_secret". A non-empty alert is
+    # shown in views/logs and the worker keeps retrying recovery;
+    # it is cleared on progress to a terminal state.
+    settle_state: str = ""
+    settle_alert: str = ""
+    settle_alert_at: int = 0
+    settle_attempts: int = 0
+    last_settle_attempt_at: int = 0
+    eth_claim_raw: str | None = None
+    eth_refund_raw: str | None = None
     events: list = field(default_factory=list)
     created_at: int = field(default_factory=lambda: int(time.time()))
 
@@ -170,7 +182,133 @@ class SwapStore:
     def list(self) -> list[SwapRecord]:
         with self._locked():
             return [self._load_unlocked(p.stem)
-                    for p in sorted(self.dir.glob("*.json"))]
+                    for p in sorted(self.dir.glob("*.json"))
+                    if p.name != "reservations.json"]
+
+    # ---- maker inventory reservations (M6) -------------------------
+    # reservations.json maps swap id -> {asset, amount, expires_at}.
+    # All updates run under the store lock (thread + flock), so two
+    # processes sharing a maker store cannot both reserve the same
+    # inventory. Expired entries are pruned on every access: a crash
+    # mid-accept cannot block the maker forever.
+    def _reservations_path(self) -> Path:
+        return self.dir / "reservations.json"
+
+    def _load_reservations_unlocked(self) -> dict:
+        path = self._reservations_path()
+        if not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text())
+        except Exception as exc:
+            # Fail closed: guessing {} could over-reserve inventory.
+            raise ValueError(
+                f"inventory reservations file is corrupt: {exc}")
+        if not isinstance(data, dict):
+            raise ValueError("inventory reservations file is corrupt")
+        return data
+
+    def _save_reservations_unlocked(self, data: dict) -> None:
+        path = self._reservations_path()
+        tmp = path.with_name(
+            f".reservations.{os.getpid()}."
+            f"{threading.get_ident()}.tmp")
+        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps(data, indent=2, sort_keys=True).encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+        self._fsync_dir()
+
+    @staticmethod
+    def _prune_reservations(data: dict, now: int) -> dict:
+        return {k: v for k, v in data.items()
+                if isinstance(v, dict)
+                and int(v.get("expires_at") or 0) > int(now)}
+
+    def reserve_inventory(self, swap_id: str, asset: str, amount: int,
+                          balance: int, ttl_seconds: int,
+                          now: int | None = None,
+                          max_open: int = 0) -> int:
+        """Atomically reserve ``amount`` of ``asset`` for ``swap_id``.
+
+        ``balance`` is the maker's current free balance of the asset.
+        Raises ValueError when other live reservations plus this one
+        would exceed it. Re-reserving the same swap replaces its
+        entry (idempotent retry). Returns total reserved by others.
+        """
+        now = int(time.time()) if now is None else int(now)
+        with self._locked():
+            data = self._prune_reservations(
+                self._load_reservations_unlocked(), now)
+            if int(max_open or 0) > 0:
+                # Count live reservations plus non-terminal responder
+                # records, atomically under the same lock, so the
+                # open-swap cap cannot be raced either.
+                open_ids = set(data)
+                for path in self.dir.glob("*.json"):
+                    if path.name == "reservations.json":
+                        continue
+                    try:
+                        rec = self._load_unlocked(path.stem)
+                    except Exception:
+                        continue
+                    if rec.role != "responder" or rec.status in (
+                            "complete", "refunded", "failed"):
+                        continue
+                    # A stale record with no lock and no unconfirmed
+                    # submission (crash/failure before locking) does
+                    # not hold inventory or an open slot forever.
+                    if (rec.qsc_lock_tx or rec.eth_lock_tx
+                            or rec.qsc_lock_unconfirmed
+                            or rec.eth_lock_raw
+                            or int(rec.created_at or 0)
+                            > now - max(60, int(ttl_seconds))):
+                        open_ids.add(rec.id)
+                open_ids.discard(swap_id)
+                if len(open_ids) >= int(max_open):
+                    self._save_reservations_unlocked(data)
+                    raise ValueError(
+                        f"maker already has {len(open_ids)} open swaps "
+                        f"(cap {int(max_open)}); refusing another accept")
+            others = sum(
+                int(v.get("amount") or 0) for k, v in data.items()
+                if k != swap_id and v.get("asset") == asset)
+            if others + int(amount) > int(balance):
+                # Persist the pruning even on refusal.
+                self._save_reservations_unlocked(data)
+                raise ValueError(
+                    "maker inventory is already reserved by other "
+                    f"swaps ({others} of {balance} {asset} reserved; "
+                    f"this swap needs {int(amount)})")
+            data[swap_id] = {
+                "asset": asset, "amount": int(amount),
+                "expires_at": now + max(60, int(ttl_seconds))}
+            self._save_reservations_unlocked(data)
+            return others
+
+    def release_inventory(self, swap_id: str) -> None:
+        with self._locked():
+            try:
+                data = self._load_reservations_unlocked()
+            except ValueError:
+                return
+            if swap_id in data:
+                data.pop(swap_id, None)
+                self._save_reservations_unlocked(data)
+
+    def reserved_inventory(self, asset: str,
+                           exclude_id: str | None = None,
+                           now: int | None = None) -> int:
+        now = int(time.time()) if now is None else int(now)
+        with self._locked():
+            data = self._prune_reservations(
+                self._load_reservations_unlocked(), now)
+            return sum(
+                int(v.get("amount") or 0) for k, v in data.items()
+                if k != exclude_id and v.get("asset") == asset)
 
     def delete(self, swap_id: str) -> None:
         try:

@@ -189,10 +189,73 @@ const QSC_WALLET = (() => {
     return signBytes(hexToBytes(hashHex));
   }
 
+  /* H8: never blind-sign a server-supplied login message. The
+     challenge must be exactly the QSwap login form, bound to this
+     page's domain and origin, naming this wallet, with a fresh
+     nonce and an expiry a few minutes out. Anything else (another
+     site's challenge relayed here, an expired or far-future one, a
+     message for a different address, extra lines) is refused
+     before the key is used. */
+  function verifyLoginMessage(message, opts = {}) {
+    const fail = (why) => {
+      throw new Error(t("Refusing to sign the login request: {why}",
+        { why }));
+    };
+    const loc = opts.location
+      || (typeof location !== "undefined" ? location : null);
+    const address = opts.address || wal.address;
+    const now = opts.now != null ? Number(opts.now)
+      : Math.floor(Date.now() / 1000);
+    if (!loc || !loc.host || !loc.origin) fail("unknown page origin");
+    if (typeof message !== "string") fail("missing message");
+    const lines = message.split("\n");
+    const want = ["Domain", "Origin", "Network", "Address", "Nonce",
+      "Issued", "Expires"];
+    if (lines.length !== want.length + 1 || lines[0] !== "QSwap login") {
+      fail("unexpected message form");
+    }
+    const fields = {};
+    for (let i = 0; i < want.length; i += 1) {
+      const prefix = `${want[i]}: `;
+      if (!lines[i + 1].startsWith(prefix)) fail("unexpected message form");
+      fields[want[i]] = lines[i + 1].slice(prefix.length);
+      if (!fields[want[i]] || fields[want[i]].trim() !== fields[want[i]]) {
+        fail("unexpected message form");
+      }
+    }
+    if (fields.Domain.toLowerCase() !== String(loc.host).toLowerCase()) {
+      fail("domain does not match this site");
+    }
+    if (fields.Origin !== loc.origin) {
+      fail("origin does not match this site");
+    }
+    if (!/^[a-z0-9][a-z0-9_-]*$/i.test(fields.Network)) {
+      fail("unexpected network");
+    }
+    if (!address || fields.Address !== address) {
+      fail("address does not match this wallet");
+    }
+    if (!/^[0-9a-f]{32}$/.test(fields.Nonce)) fail("bad nonce");
+    const issued = Number(fields.Issued);
+    const expires = Number(fields.Expires);
+    if (!Number.isInteger(issued) || !Number.isInteger(expires)
+        || String(issued) !== fields.Issued
+        || String(expires) !== fields.Expires) {
+      fail("bad expiry");
+    }
+    // Five-minute challenge, small clock-skew allowance both ways.
+    if (expires <= issued || expires - issued > 300
+        || now > expires + 30 || issued > now + 60) {
+      fail("login request is expired or not yet valid");
+    }
+    return fields;
+  }
+
   async function signIn(onDone) {
     const challenge = await post("/api/login/challenge", {
       address: wal.address, pk: wal.pk,
     });
+    verifyLoginMessage(challenge && challenge.message);
     const message = new TextEncoder().encode(challenge.message);
     const signature = await signBytes(message);
     const out = await post("/api/login", {
@@ -210,7 +273,7 @@ const QSC_WALLET = (() => {
   return { wal, loadVault, saveVault, removeVault, clearKey, setWallet,
            restoreSession, saveSession, getToken,
            isLocalHost, shortAddr, post, encryptSecret, decryptSecret,
-           signHash, signIn, SK_LEN, SCHEMES, LABEL };
+           signHash, signIn, verifyLoginMessage, SK_LEN, SCHEMES, LABEL };
 })();
 
 /* Login gate UI: create, recover, import or unlock a QSC wallet and sign in. */

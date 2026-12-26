@@ -23,6 +23,9 @@ def _setup(tmp_path):
     maker_qsc = FakeQscKey(2)
     taker_eth = FakeEthKey("0x" + "a" * 40)
     maker_eth = FakeEthKey("0x" + "b" * 40)
+    for tok in cfg.eth_tokens.values():
+        eth.token_balances[(tok.address.lower(),
+                            maker_eth.address.lower())] = 10 ** 12
     taker = SwapEngine(qsc, eth, SwapStore(tmp_path / "taker"), cfg,
                        qsc_key=taker_qsc, eth_key=taker_eth, clock=clock)
     maker = SwapEngine(qsc, eth, SwapStore(tmp_path / "maker"), cfg,
