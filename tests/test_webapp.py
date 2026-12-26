@@ -1698,6 +1698,21 @@ def test_mainnet_accept_refuses_browser_order_after_restart_without_opt_in(
     assert qsc.locks == {}
 
 
+def test_mainnet_guard_holds_at_any_height(tmp_path, monkeypatch):
+    # No SHA-256 timelock activation: far past the old proposed
+    # height the link is still unverifiable and the guard still
+    # refuses browser-secret swaps without the explicit opt-in.
+    client, qsc, eth, _app = _mainnet_client(tmp_path, monkeypatch)
+    qsc.height_value = 10 ** 9
+    status = client.get("/api/status").get_json()
+    assert status["browser_secret_swaps_enabled"] is False
+    assert status["qsc"]["hash_rule"] == "keccak512"
+    assert status["qsc"]["hash_link_verifiable"] is False
+    assert "sha256_timelock_height" not in status["qsc"]
+    res = client.post("/api/swaps", json=_browser_hash_body())
+    assert res.status_code == 403, res.get_json()
+
+
 def test_sepolia_and_devnet_browser_secret_swaps_unaffected(tmp_path):
     client, qsc, eth, clock = _client(tmp_path)
     assert client.get("/api/status").get_json()[

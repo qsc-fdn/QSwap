@@ -3,17 +3,12 @@
 Implements the first phases of [PLAN.md](PLAN.md): one secret, two hashes.
 
 - Ethereum lock: `SHA-256(secret)` in QuantaSwap's `HTLCv3` contract.
-- QSC lock: `Keccak-512(secret)` in QSC's native timelock (after the hash fork),
-  `SHA-256(secret)` before it, and `SHA-256(secret)` again from the QSC
-  SHA-256 timelock activation (`qsc_sha256_timelock_height`, default 12000,
-  plus the profile's `qsc_confirmations` as a safety margin). From that
-  height both hashlocks are the same SHA-256, so the maker verifies the
-  hash link by equality and browser-secret swaps need no trusted-hash-link
-  opt-in on mainnet; a mismatched pair is refused even with the opt-in.
-  Below that height the Keccak-512 rule and the mainnet guard are unchanged.
-  The rule is chosen at lock prepare/accept height (locks land at that
-  height or later, so a SHA-256 lock is never offered below activation);
-  `QSC_SWAP_SHA256_TIMELOCK_HEIGHT=0` disables the SHA-256 rule.
+- QSC lock: `Keccak-512(secret)` in QSC's native timelock (after the hash
+  fork), `SHA-256(secret)` before it. Node consensus is unchanged, so
+  post-fork the two hashlocks never match and the maker cannot verify a
+  browser taker's hash link: browser-secret swaps are refused on mainnet
+  unless the operator explicitly sets `QSC_SWAP_ALLOW_TRUSTED_HASH_LINK=1`
+  (trusted, capped takers only).
 - No QSC consensus change. The CLI uses a simple quote and out-of-band JSON
   order exchange with one first-party maker.
 

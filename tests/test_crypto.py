@@ -20,6 +20,10 @@ def test_secret_and_hashes():
     assert qsc_secret_hash(s, height=None) == keccak512_bytes(s)
     assert qsc_secret_hash(s, height=3200, keccak512_height=3200) == keccak512_bytes(s)
     assert qsc_secret_hash(s, height=10, keccak512_height=3200) == sha256_bytes(s)
+    # No SHA-256 timelock activation in node consensus: post-fork
+    # locks stay Keccak-512 at every later height.
+    assert qsc_secret_hash(s, height=10 ** 9, keccak512_height=3200) == \
+        keccak512_bytes(s)
 
 
 def test_hashes_match_qsc_node_timelock():

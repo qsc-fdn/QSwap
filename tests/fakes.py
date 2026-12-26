@@ -51,8 +51,7 @@ class _PreparedTx:
 
 
 class FakeQsc:
-    def __init__(self, clock=None, keccak512_height=3200,
-                 sha256_timelock_height=12000):
+    def __init__(self, clock=None, keccak512_height=3200):
         self.height_value = 10
         self.locks = {}
         self.txs = []
@@ -60,9 +59,6 @@ class FakeQsc:
         self.balances = {}
         self.claim_fee = 1000
         self.keccak512_height = keccak512_height
-        # Node accepts a 32-byte SHA-256 secret_hash (length-tagged,
-        # alongside 64-byte Keccak-512) from this height; None = never.
-        self.sha256_timelock_height = sha256_timelock_height
         self.clock = clock
         self._seq = 0
         self._pending = {}
@@ -92,8 +88,8 @@ class FakeQsc:
         return hashlib.sha256(label).digest().hex()
 
     def _hash(self, secret, at_height, secret_hash=None):
-        # Length-tagged: a stored 32-byte hash is SHA-256, a 64-byte
-        # hash is Keccak-512, whatever the current height.
+        # A stored 32-byte hash is a pre-fork SHA-256 lock, a 64-byte
+        # hash is Keccak-512; claim checks follow the stored length.
         if secret_hash is not None:
             return (sha256_bytes(secret) if len(secret_hash) == 32
                     else keccak512_bytes(secret))
@@ -107,13 +103,9 @@ class FakeQsc:
             raise ValueError("unlock not in future")
         if refund_height <= unlock_height:
             raise ValueError("bad window")
-        if self.height_value < self.keccak512_height:
-            allowed = (32,)
-        elif (self.sha256_timelock_height
-              and self.height_value >= self.sha256_timelock_height):
-            allowed = (32, 64)
-        else:
-            allowed = (64,)
+        # Node consensus: 32-byte SHA-256 pre-fork, 64-byte
+        # Keccak-512 from the fork on, at every later height.
+        allowed = (32,) if self.height_value < self.keccak512_height else (64,)
         if secret_hash and len(secret_hash) not in allowed:
             raise ValueError("wrong secret hash rule for this height")
         lock_id = self._next_id()
