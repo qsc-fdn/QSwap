@@ -522,7 +522,10 @@ def test_garden_get_swap_decodes_open_claimed_refunded():
     assert swap.recipient.lower() == GREDEEMER.lower()
     assert swap.token.lower() == GTOKEN.lower()
     assert swap.amount == 10_000_000
-    assert swap.timeout == rpc.block_ts + (800 - 100) * 12
+    # M8: anchored to the initiated block, not now + remaining.
+    assert swap.timeout == rpc.block_ts + 600 * 12
+    assert swap.deadline_block == 800
+    assert swap.timelock_blocks == 600
     rpc.order_tuple = (GOWNER, GREDEEMER, 200, 600, 10_000_000, 250)
     rpc.logs = [{"data": "0x" + encode(["bytes"], [secret]).hex()}]
     swap = rpc.get_swap(h)

@@ -1584,6 +1584,10 @@ def _mainnet_client(tmp_path, monkeypatch, *, allow_env=None,
     else:
         monkeypatch.setenv("QSC_SWAP_ALLOW_TRUSTED_HASH_LINK", allow_env)
     cfg = load_config("mainnet")
+    # M16: shipped mainnet placeholders (example.com node, public
+    # RPC) refuse startup; point the profile at operator endpoints.
+    cfg.qsc_node = "qsc-node.qsc-foundation.org:19009"
+    cfg.eth_rpc = "https://eth-rpc.qsc-foundation.org"
     clock = Clock(now=int(time.time()))
     qsc = FakeQsc(clock=clock)
     eth = FakeEth(clock)
@@ -1754,6 +1758,8 @@ def test_mainnet_requires_secure_cookie(tmp_path, monkeypatch):
     cfg = load_config("sepolia")
     cfg.name = "custom"
     cfg.eth_chain_id = 1
+    cfg.qsc_node = "qsc-node.qsc-foundation.org:19009"
+    cfg.eth_rpc = "https://eth-rpc.qsc-foundation.org"
     clock = Clock(now=int(time.time()))
     with pytest.raises(ValueError, match="QSC_SWAP_COOKIE_SECURE"):
         create_app(
@@ -1818,7 +1824,7 @@ def test_security_headers_hsts_in_https_mode(tmp_path, monkeypatch):
     assert res.headers["Strict-Transport-Security"] == \
         "max-age=31536000; includeSubDomains"
     assert "upgrade-insecure-requests" in csp
-    assert "connect-src 'self' https://ethereum-rpc.publicnode.com" in csp
+    assert "connect-src 'self' https://eth-rpc.qsc-foundation.org" in csp
     # Behind the TLS proxy the forwarded proto also turns HSTS on.
     dev, *_ = _client(tmp_path / "dev")
     res = dev.get("/", headers={"X-Forwarded-Proto": "https"})

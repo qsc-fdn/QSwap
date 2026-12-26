@@ -579,8 +579,23 @@ function loadCoinbaseWallet() {
   const ready = window.QSwapCoinbaseWallet && window.QSwapCoinbaseWallet.createCoinbaseWalletSDK;
   if (ready) return Promise.resolve(ready);
   if (!cbLoader) {
-    cbLoader = new Promise((resolve, reject) => {
+    cbLoader = (async () => {
+      /* H9: pin the lazily loaded bundle with the SHA-384 from
+         /vendor-manifest.json when the operator generated one. */
+      let integrity = "";
+      try {
+        const res = await fetch("/vendor-manifest.json");
+        const manifest = await res.json();
+        const entry = manifest && manifest.files
+          && manifest.files["vendor/coinbase_wallet.js"];
+        if (entry && entry.integrity) integrity = entry.integrity;
+      } catch (e) { /* no manifest: local dev, load unpinned */ }
+      return new Promise((resolve, reject) => {
       const s = document.createElement("script");
+      if (integrity) {
+        s.integrity = integrity;
+        s.crossOrigin = "anonymous";
+      }
       s.src = "/vendor/coinbase_wallet.js";
       s.onload = () => {
         const lib = window.QSwapCoinbaseWallet && window.QSwapCoinbaseWallet.createCoinbaseWalletSDK;
@@ -592,7 +607,8 @@ function loadCoinbaseWallet() {
         reject(new Error(t("Coinbase Wallet library did not load.")));
       };
       (document.head || document.body).appendChild(s);
-    });
+      });
+    })();
   }
   return cbLoader;
 }
@@ -1621,8 +1637,17 @@ async function completeTxRequest(view, req, opts = {}) {
 }
 
 /* ---- tabs ---------------------------------------------------------- */
+/* M15: when the operator pinned the maker desk to a separate admin
+   origin, this (public) origin must not offer it: the maker key
+   should only ever be unlocked on the admin origin. The server
+   enforces the same rule on settings/accept/settle. */
+function makerDeskAllowed() {
+  const desk = state.status && state.status.maker_desk;
+  return !(desk && desk.separate_origin && !desk.on_admin_origin);
+}
 function switchTab(tab) {
-  if (tab === "maker" && !(state.status && state.status.is_maker)) tab = "swap";
+  if (tab === "maker" && !(state.status && state.status.is_maker
+      && makerDeskAllowed())) tab = "swap";
   state.tab = tab;
   $$(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${tab}`));
@@ -1639,10 +1664,11 @@ function renderStatus() {
   renderNetBadge();
   renderSwapForm();
   const maker = !!(state.status && state.status.is_maker);
+  const desk = maker && makerDeskAllowed();
   const makerTab = document.querySelector('.tab[data-tab="maker"]');
-  if (makerTab) makerTab.hidden = !maker;
-  if (!maker && state.tab === "maker") switchTab("swap");
-  if (maker) renderMaker();
+  if (makerTab) makerTab.hidden = !desk;
+  if (!desk && state.tab === "maker") switchTab("swap");
+  if (desk) renderMaker();
 }
 
 function renderNetBadge() {
@@ -1851,20 +1877,47 @@ function renderTakerAddrs() {
 }
 
 /* Browser taker swap secrets: made here and kept in this browser until the
-   claim, so the server never sees the secret before the claim. */
+   claim, so the server never sees the secret before the claim. They must
+   survive a tab close (claim/refund recovery), so they stay in
+   localStorage -- unlike the session token and unlocked key, which are
+   sessionStorage-only and cleared on logout. Hardening (H9): entries
+   carry a timestamp and are pruned after 7 days (swap timeouts are
+   hours), and terminal swaps drop theirs (dropSwapSecret). Logout does
+   NOT clear swap secrets: that would strand an open swap's claim.
+   Legacy plain-string entries are still read, for recovery. */
 const SECRET_KEY = "qswap.secrets.v1";
+const SECRET_TTL_MS = 7 * 24 * 3600 * 1000;
 function loadSecrets() {
-  try { return JSON.parse(localStorage.getItem(SECRET_KEY) || "{}") || {}; }
+  let all;
+  try { all = JSON.parse(localStorage.getItem(SECRET_KEY) || "{}") || {}; }
   catch (e) { return {}; }
+  const now = Date.now();
+  let pruned = false;
+  for (const [id, entry] of Object.entries(all)) {
+    if (entry && typeof entry === "object"
+        && now - Number(entry.at || 0) > SECRET_TTL_MS) {
+      delete all[id];
+      pruned = true;
+    }
+  }
+  if (pruned) {
+    try { localStorage.setItem(SECRET_KEY, JSON.stringify(all)); }
+    catch (e) { /* ignore */ }
+  }
+  return all;
 }
 function saveSwapSecret(id, secret) {
   try {
     const all = loadSecrets();
-    all[id] = secret;
+    all[id] = { secret, at: Date.now() };
     localStorage.setItem(SECRET_KEY, JSON.stringify(all));
   } catch (e) { /* storage is blocked */ }
 }
-function getSwapSecret(id) { return loadSecrets()[id] || ""; }
+function getSwapSecret(id) {
+  const entry = loadSecrets()[id];
+  if (!entry) return "";
+  return typeof entry === "string" ? entry : (entry.secret || "");
+}
 function dropSwapSecret(id) {
   try {
     const all = loadSecrets();

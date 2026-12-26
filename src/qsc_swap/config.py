@@ -83,11 +83,53 @@ class NetworkConfig:
     # Web swap creation must carry a live quote_id.
     require_quote_id: bool = False
     inventory_reservation_ttl_seconds: int = 1800
+    # ---- M7: griefing / taker-abandonment controls ----------------
+    # Open maker swaps per taker identity (ETH or QSC address match),
+    # enforced atomically with the inventory reservation. 0 = uncapped
+    # (only sensible on a local devnet). The loader defaults a profile
+    # that omits it to 3, so a custom mainnet profile is capped too.
+    max_open_swaps_per_user: int = 3
+    # Hard caps on timelock durations. A counterparty lock (or a
+    # caller-supplied T1/T2 / lock window) longer than these is
+    # rejected instead of locking maker capital for an unbounded
+    # option period. 0 in a profile means "derive from t1/t2" at load.
+    max_t1_seconds: int = 0
+    max_t2_seconds: int = 0
+    # Auto-accept is opt-in on mainnet: None (loader default) resolves
+    # to False for a production profile and True elsewhere. A manual
+    # maker accept is always allowed; only worker auto-accepts check
+    # this (engine maker_lock_* with auto_accept=True, and the web
+    # settings default).
+    maker_auto_accept: bool | None = None
+    # A maker accept must happen within this many seconds of the
+    # counterparty lock (estimated from its timeout/heights); after
+    # that the order is stale and must be re-quoted/re-locked rather
+    # than accepted at an old price with a shortened window.
+    # 0 = no accept expiry.
+    maker_accept_expiry_seconds: int = 0
+    # QSC gas top-up: hard cap (0 = gas_topup_shor) and, by default,
+    # only send it once the QSC claim window has opened and both legs
+    # are verified open, so an abandoning taker cannot collect it
+    # long before a claim is even possible.
+    gas_topup_max_shor: int = 0
+    gas_topup_delay_until_unlock: bool = True
+    # ---- M8: Garden signing window --------------------------------
+    # A prepared Garden lock request must be signed within this many
+    # seconds; after that it must be re-prepared so the block timelock
+    # is anchored near signing time, not prepare time.
+    garden_lock_sign_ttl_seconds: int = 900
     # ---- M4: stuck settlement escalation --------------------------
     # Attempts (settle polls that cannot progress) before a recovery
     # probe (e.g. a refund attempt against an "unknown" lock) and
     # before the alert is treated as escalated in logs/views.
     stuck_settle_max_attempts: int = 5
+
+    @property
+    def auto_accept_enabled(self) -> bool:
+        """Effective auto-accept default: off on mainnet unless opted in."""
+        if self.maker_auto_accept is not None:
+            return bool(self.maker_auto_accept)
+        return not self.production
 
     @property
     def production(self) -> bool:
@@ -159,7 +201,7 @@ def load_config(name: str, path: str | os.PathLike | None = None) -> NetworkConf
                                 f"{symbol} codehash"),
             htlc_codehash=_norm_hash(tok.get("htlc_codehash"),
                                      f"{symbol} htlc_codehash"))
-    return NetworkConfig(
+    return _validate_timeouts(NetworkConfig(
         name=name,
         eth_chain_id=int(raw["eth_chain_id"]),
         eth_rpc=str(raw["eth_rpc"]),
@@ -205,4 +247,50 @@ def load_config(name: str, path: str | os.PathLike | None = None) -> NetworkConf
             raw.get("inventory_reservation_ttl_seconds") or 1800),
         stuck_settle_max_attempts=max(
             1, int(raw.get("stuck_settle_max_attempts") or 5)),
-    )
+        max_open_swaps_per_user=(
+            3 if raw.get("max_open_swaps_per_user") is None
+            else max(0, int(raw["max_open_swaps_per_user"]))),
+        max_t1_seconds=int(raw.get("max_t1_seconds") or 0),
+        max_t2_seconds=int(raw.get("max_t2_seconds") or 0),
+        maker_auto_accept=(
+            None if raw.get("maker_auto_accept") is None
+            else bool(raw["maker_auto_accept"])),
+        maker_accept_expiry_seconds=max(
+            0, int(raw.get("maker_accept_expiry_seconds") or 0)),
+        gas_topup_max_shor=max(
+            0, int(raw.get("gas_topup_max_shor") or 0)),
+        gas_topup_delay_until_unlock=bool(
+            raw.get("gas_topup_delay_until_unlock", True)),
+        garden_lock_sign_ttl_seconds=max(
+            60, int(raw.get("garden_lock_sign_ttl_seconds") or 900)),
+    ))
+
+
+def _validate_timeouts(cfg: NetworkConfig) -> NetworkConfig:
+    """Resolve/validate M7 timelock caps; fail closed on absurd values."""
+    if cfg.t1_seconds <= 0 or cfg.t2_seconds <= 0:
+        raise ValueError("t1_seconds/t2_seconds must be positive")
+    if cfg.t1_seconds < 2 * cfg.t2_seconds:
+        raise ValueError("t1_seconds must be at least 2 * t2_seconds")
+    if not cfg.max_t1_seconds:
+        # Signing/confirmation slack over the nominal T1, but never an
+        # open-ended option: at most twice T1 or T1 + 1h, whichever is
+        # larger, and never more than a day by default.
+        cfg.max_t1_seconds = min(
+            86_400, max(2 * cfg.t1_seconds, cfg.t1_seconds + 3600))
+    if not cfg.max_t2_seconds:
+        cfg.max_t2_seconds = min(
+            43_200, max(2 * cfg.t2_seconds, cfg.t2_seconds + 1800))
+    if cfg.max_t1_seconds < cfg.t1_seconds:
+        raise ValueError("max_t1_seconds is below t1_seconds")
+    if cfg.max_t2_seconds < cfg.t2_seconds:
+        raise ValueError("max_t2_seconds is below t2_seconds")
+    if cfg.max_t1_seconds > 7 * 86_400 or cfg.max_t2_seconds > 7 * 86_400:
+        raise ValueError(
+            "max_t1_seconds/max_t2_seconds over 7 days are refused: "
+            "a timelock that long is a griefing vector, not a swap")
+    if cfg.maker_accept_expiry_seconds and \
+            cfg.maker_accept_expiry_seconds >= cfg.t1_seconds:
+        raise ValueError(
+            "maker_accept_expiry_seconds must be shorter than t1_seconds")
+    return cfg

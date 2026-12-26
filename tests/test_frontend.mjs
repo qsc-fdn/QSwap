@@ -1887,3 +1887,40 @@ test("Garden redeem order id is recomputed from its terms", async () => {
     ctx);
   assert.equal(manual.needsConfirm, true);
 });
+
+test("swap secrets expire, legacy entries still recover (H9)", () => {
+  const { ctx } = makeContext();
+  const secret = "ab".repeat(32);
+  vm.runInContext(`saveSwapSecret("s1", "${secret}")`, ctx);
+  assert.equal(vm.runInContext(`getSwapSecret("s1")`, ctx), secret);
+  const stored = JSON.parse(ctx.localStorage.getItem("qswap.secrets.v1"));
+  assert.equal(stored.s1.secret, secret);
+  assert.ok(Math.abs(Date.now() - stored.s1.at) < 60000);
+  // Legacy plain-string entry (pre-hardening) is still readable.
+  ctx.localStorage.setItem("qswap.secrets.v1",
+    JSON.stringify({ old: secret }));
+  assert.equal(vm.runInContext(`getSwapSecret("old")`, ctx), secret);
+  // Entries older than 7 days are pruned on load.
+  ctx.localStorage.setItem("qswap.secrets.v1", JSON.stringify({
+    stale: { secret, at: Date.now() - 8 * 24 * 3600 * 1000 },
+    fresh: { secret, at: Date.now() },
+  }));
+  assert.equal(vm.runInContext(`getSwapSecret("stale")`, ctx), "");
+  assert.equal(vm.runInContext(`getSwapSecret("fresh")`, ctx), secret);
+  assert.deepEqual(
+    Object.keys(JSON.parse(ctx.localStorage.getItem("qswap.secrets.v1"))),
+    ["fresh"]);
+});
+
+test("maker desk hidden off the admin origin (M15)", () => {
+  const { ctx } = makeContext();
+  const allowed = () => vm.runInContext("makerDeskAllowed()", ctx);
+  vm.runInContext("state.status = { is_maker: true }", ctx);
+  assert.equal(allowed(), true); // single-origin legacy desk
+  vm.runInContext(`state.status = { is_maker: true, maker_desk:
+    { separate_origin: true, on_admin_origin: false } }`, ctx);
+  assert.equal(allowed(), false);
+  vm.runInContext(`state.status = { is_maker: true, maker_desk:
+    { separate_origin: true, on_admin_origin: true } }`, ctx);
+  assert.equal(allowed(), true);
+});

@@ -1,10 +1,22 @@
 # QSC ↔ ETH Atomic Swap — Draft Plan
 
-Status: draft for review. Date: 2026-12-16.
-Implementation: MVP library, CLI, maker quote endpoint, local web app and tests
-are in this repo; see `README.md`. Local devnet run done (both directions and
-refund paths, post-fork QSC hash rule). Sepolia/mainnet run and browser wallet
-signing are not done yet.
+Status: draft for review. Date: 2026-12-16; status notes updated
+2026-12-26. This plan is the original design draft — `README.md` is
+the current status source where they disagree.
+Implementation: MVP library, CLI, maker quote endpoint, web app
+(browser QSC/ETH wallet signing with client-side verification of
+server-supplied transactions, browser-generated swap secret) and
+tests are in this repo; see `README.md`. Local devnet run done
+(both directions and refund paths, post-fork QSC hash rule).
+Sepolia/mainnet live runs are not done yet. Post-fork the maker
+cannot verify a browser taker's hash link (QSC Keccak-512 vs ETH
+SHA-256, no consensus change), so browser-secret swaps are refused
+on mainnet unless the operator explicitly opts in for trusted,
+capped takers (`QSC_SWAP_ALLOW_TRUSTED_HASH_LINK=1`). The web UI
+trades USDC/USDT (Garden HTLCs on mainnet); native ETH is
+engine/CLI only. Maker caps, a separate maker-desk admin origin
+(`docs/MAKER_DESK.md`), vendor-JS hash pinning (`docs/VENDOR.md`)
+and ready-to-paste CI (`docs/CI.md`) are in place.
 QSC_node post-fork escrow address fix is in (`fc8d425`); the helper and tests
 now cover post-fork locks.
 References: `DigitalGuards/QuantaSwap` (README, `docs/ARCHITECTURE.md`, `config/protocol-v2.json`)
@@ -215,8 +227,9 @@ for gas. If the user has no ETH for gas, the maker submits the claim.
   scans, QSC claims wait for `unlock_height`, nonce reset after a dropped QSC
   tx, ETH refund waits for the latest block timestamp, failed source locks
   marked `failed`.
-- Not done: browser wallet signing for timelock transactions (the web app
-  signs with local keys on the server), Sepolia public testnet run, audits.
+- Not done at that date: browser wallet signing for timelock
+  transactions (since implemented, with client-side verification),
+  Sepolia public testnet run, audits (G6/G7 still open).
 
 ## 10. Open decisions
 1. Confirm the active Keccak-512 fork height (3200 in `pos.py` vs 3100 in docs)

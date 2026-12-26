@@ -17,10 +17,21 @@ Production (mainnet) guards, all fail-closed:
   (QSC_SWAP_COOKIE_SECURE=1, i.e. behind HTTPS; review H11).
 * Every response carries a strict Content-Security-Policy and the
   usual security headers (review H9); see _content_security_policy.
+* Mainnet refuses placeholder endpoints (example.com QSC node, known
+  public ETH RPCs) at startup (review M16); see
+  _mainnet_placeholder_problems.
+* The maker desk can be pinned to a separate admin origin with
+  QSC_SWAP_ADMIN_ORIGIN so the maker key is never unlocked on the
+  public taker origin (review M15); without it, startup and maker
+  login warn loudly. See docs/MAKER_DESK.md.
+* Vendored JS can be pinned by web/vendor-manifest.json (SHA-384);
+  QSC_SWAP_REQUIRE_VENDOR_MANIFEST=1 makes a missing/mismatched
+  manifest refuse startup (review H9). See docs/VENDOR.md.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import deque
 from contextlib import nullcontext
 import hashlib
@@ -125,6 +136,218 @@ def _is_production_profile(cfg) -> bool:
 def _trusted_hash_link_opt_in() -> bool:
     """Explicit operator opt-in to trusted hash links; only ``1`` counts."""
     return os.environ.get(ALLOW_TRUSTED_HASH_LINK_ENV) == "1"
+
+
+ADMIN_ORIGIN_ENV = "QSC_SWAP_ADMIN_ORIGIN"
+REQUIRE_ADMIN_ORIGIN_ENV = "QSC_SWAP_REQUIRE_ADMIN_ORIGIN"
+ALLOW_PUBLIC_RPC_ENV = "QSC_SWAP_ALLOW_PUBLIC_RPC"
+REQUIRE_VENDOR_MANIFEST_ENV = "QSC_SWAP_REQUIRE_VENDOR_MANIFEST"
+VENDOR_MANIFEST_NAME = "vendor-manifest.json"
+
+
+def _is_loopback_host(host: str) -> bool:
+    host = str(host or "").strip().lower().strip("[]")
+    return (host in ("localhost", "::1") or host.startswith("127."))
+
+
+def _normalize_admin_origin(value):
+    """Validate/normalize a maker-desk admin origin (M15).
+
+    Returns ``scheme://host[:port]`` or None when unset. Anything
+    else (path, query, userinfo, plain HTTP off loopback) raises
+    ValueError: a mis-typed admin origin must fail closed at
+    startup, not silently leave the desk on the public origin.
+    """
+    if value is None or not str(value).strip():
+        return None
+    text = str(value).strip().rstrip("/")
+    parts = urllib.parse.urlsplit(text)
+    try:
+        _port = parts.port
+    except ValueError:
+        raise ValueError(f"{ADMIN_ORIGIN_ENV} has an invalid port")
+    if (parts.scheme not in ("http", "https") or not parts.hostname
+            or parts.username or parts.password
+            or parts.path.strip("/") or parts.query or parts.fragment):
+        raise ValueError(
+            f"{ADMIN_ORIGIN_ENV} must be a bare origin like "
+            "https://admin.swap.example.com or http://127.0.0.1:8091")
+    if parts.scheme == "http" and not _is_loopback_host(parts.hostname):
+        raise ValueError(
+            f"{ADMIN_ORIGIN_ENV} must use https (http is loopback-only): "
+            "the maker key must not be unlocked over plain HTTP")
+    return f"{parts.scheme}://{parts.netloc.lower()}"
+
+
+def _request_on_admin_origin(admin_origin, host, *, forwarded_proto="",
+                             is_secure=False, cookie_secure=False) -> bool:
+    """True when this request arrived on the admin origin (M15).
+
+    Host must match exactly (including port). For an https admin
+    origin the request must also be HTTPS: directly, via the TLS
+    proxy's X-Forwarded-Proto, or declared by the Secure-cookie
+    deployment flag (same signal HSTS uses).
+    """
+    if not admin_origin:
+        return False
+    parts = urllib.parse.urlsplit(admin_origin)
+    if str(host or "").strip().lower() != parts.netloc.lower():
+        return False
+    if parts.scheme == "https":
+        proto = str(forwarded_proto or "").split(",")[0].strip().lower()
+        return bool(is_secure or cookie_secure or proto == "https")
+    return True
+
+
+# Known keyless public Ethereum RPC hosts. On mainnet these are a
+# placeholder, not an operator endpoint: a single public RPC can lie
+# about locks, censor claims and see revealed secrets (H5/M16).
+_PUBLIC_ETH_RPC_HOSTS = {
+    "ethereum-rpc.publicnode.com", "ethereum.publicnode.com",
+    "eth.llamarpc.com", "rpc.ankr.com", "cloudflare-eth.com",
+    "eth-mainnet.public.blastapi.io", "mainnet.gateway.tenderly.co",
+    "rpc.mevblocker.io", "eth.drpc.org", "1rpc.io",
+}
+
+
+def _placeholder_host(host: str) -> bool:
+    host = str(host or "").strip().lower().strip("[]")
+    return (not host or host in ("example.com", "example.org",
+                                 "example.net", "placeholder")
+            or host.endswith((".example.com", ".example.org",
+                              ".example.net", ".invalid", ".example"))
+            or "placeholder" in host or "changeme" in host
+            or "your-" in host)
+
+
+def _mainnet_placeholder_problems(cfg) -> list:
+    """Placeholder endpoints that must refuse mainnet startup (M16).
+
+    Empty list off mainnet, so sepolia/devnet keep their shipped
+    placeholder QSC node and public RPC. On mainnet (by profile name
+    or chain id 1): an example.com/placeholder QSC node always
+    refuses; a known public ETH RPC refuses unless the operator
+    explicitly sets QSC_SWAP_ALLOW_PUBLIC_RPC=1.
+    """
+    if not _is_production_profile(cfg):
+        return []
+    problems = []
+    qsc_node = str(getattr(cfg, "qsc_node", "") or "").strip()
+    qsc_host = qsc_node.rsplit("@", 1)[-1].split("/")[0]
+    qsc_host = qsc_host.rsplit(":", 1)[0] if qsc_host.count(":") == 1 \
+        else qsc_host
+    if _placeholder_host(qsc_host):
+        problems.append(
+            f"QSC node {qsc_node or '(unset)'!r} is a placeholder; "
+            "set --qsc-node / QSC_SWAP_QSC_NODE to your real node")
+    eth_rpc = str(getattr(cfg, "eth_rpc", "") or "").strip()
+    rpc_host = (urllib.parse.urlsplit(eth_rpc).hostname or "").lower()
+    if _placeholder_host(rpc_host):
+        problems.append(
+            "ETH RPC is a placeholder; set --eth-rpc / "
+            "QSC_SWAP_ETH_RPC to your real endpoint")
+    elif (rpc_host in _PUBLIC_ETH_RPC_HOSTS
+            and os.environ.get(ALLOW_PUBLIC_RPC_ENV) != "1"):
+        problems.append(
+            f"ETH RPC host {rpc_host} is a public RPC; use your own "
+            f"endpoint, or set {ALLOW_PUBLIC_RPC_ENV}=1 to accept "
+            "the public-RPC trust/censorship risk explicitly")
+    return problems
+
+
+def _vendor_manifest_path(web_dir=None) -> Path:
+    return Path(web_dir or WEB_DIR) / VENDOR_MANIFEST_NAME
+
+
+def build_vendor_manifest(web_dir=None) -> dict:
+    """SHA-384 manifest of every file under web/vendor/ (H9).
+
+    Generated by scripts/vendor_manifest.py after vendoring; the
+    hashes double as Subresource Integrity values for the script
+    tags. Returns an empty-files manifest when web/vendor/ is
+    absent (it is deployed separately in some checkouts).
+    """
+    root = Path(web_dir or WEB_DIR)
+    vendor = root / "vendor"
+    files = {}
+    if vendor.is_dir():
+        for path in sorted(p for p in vendor.rglob("*") if p.is_file()):
+            data = path.read_bytes()
+            digest = base64.b64encode(
+                hashlib.sha384(data).digest()).decode("ascii")
+            files[path.relative_to(root).as_posix()] = {
+                "integrity": f"sha384-{digest}",
+                "bytes": len(data),
+            }
+    return {"version": 1, "algorithm": "sha384", "files": files}
+
+
+def _load_vendor_manifest(web_dir=None):
+    path = _vendor_manifest_path(web_dir)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {"version": 0, "files": None}
+    return data if isinstance(data, dict) else {"version": 0,
+                                                 "files": None}
+
+
+def vendor_manifest_problems(web_dir=None, *, require=False) -> list:
+    """Vendor integrity problems (H9); empty means verified/absent-ok.
+
+    A present manifest is always verified (missing file, extra
+    unlisted vendor file, hash or size mismatch all fail). With
+    ``require`` a missing manifest, or a manifest listing no files
+    while the page references vendor scripts, also fails: that is
+    the fail-closed deployment option. Without it, no manifest is
+    only a startup warning (local dev checkouts without web/vendor/).
+    """
+    root = Path(web_dir or WEB_DIR)
+    manifest = _load_vendor_manifest(root)
+    actual = build_vendor_manifest(root)["files"]
+    if manifest is None:
+        if require:
+            return [f"{VENDOR_MANIFEST_NAME} is missing; vendor the "
+                    "bundles and run scripts/vendor_manifest.py "
+                    "(see docs/VENDOR.md)"]
+        return []
+    listed = manifest.get("files")
+    if not isinstance(listed, dict):
+        return [f"{VENDOR_MANIFEST_NAME} is unreadable or malformed"]
+    problems = []
+    if require and not listed:
+        problems.append(
+            f"{VENDOR_MANIFEST_NAME} lists no vendor files, but the "
+            "page loads /vendor/*.js; vendor the bundles and "
+            "regenerate the manifest (see docs/VENDOR.md)")
+    for rel in sorted(set(listed) - set(actual)):
+        problems.append(f"vendor file {rel} is in the manifest but "
+                        "missing on disk")
+    for rel in sorted(set(actual) - set(listed)):
+        problems.append(f"vendor file {rel} is not in "
+                        f"{VENDOR_MANIFEST_NAME}; regenerate it after "
+                        "reviewing the new bundle")
+    for rel in sorted(set(actual) & set(listed)):
+        want = listed[rel] if isinstance(listed[rel], dict) else {}
+        if want.get("integrity") != actual[rel]["integrity"]:
+            problems.append(f"vendor file {rel} hash mismatch "
+                            "(bundle changed since the manifest was "
+                            "generated)")
+        elif want.get("bytes") != actual[rel]["bytes"]:
+            problems.append(f"vendor file {rel} size mismatch")
+    return problems
+
+
+def _vendor_integrity_map(web_dir=None) -> dict:
+    manifest = _load_vendor_manifest(web_dir) or {}
+    listed = manifest.get("files")
+    if not isinstance(listed, dict):
+        return {}
+    return {"/" + rel: entry["integrity"]
+            for rel, entry in listed.items()
+            if isinstance(entry, dict) and entry.get("integrity")}
 
 
 def _rpc_origin(url) -> str:
@@ -638,7 +861,7 @@ class SwapApp:
         base = {"usdc_buy_price": "0.105", "usdc_sell_price": "0.095",
                 "usdt_buy_price": "0.105", "usdt_sell_price": "0.095",
                 "min_qsc": "1000", "max_qsc": "100000",
-                "auto_accept": True}
+                "auto_accept": bool(getattr(self.cfg, "auto_accept_enabled", True))}
         if self.settings_path.exists():
             try:
                 base.update(json.loads(self.settings_path.read_text()))
@@ -1355,7 +1578,7 @@ class SwapApp:
         return actions
 
     # ---- actions -----------------------------------------------------
-    def _accept_locked(self, t):
+    def _accept_locked(self, t, auto_accept=False):
         # Last line of defence before the maker locks real funds
         # (also covers orders created before the guard, and the
         # auto-accept worker). An empty secret_hex means the taker
@@ -1384,7 +1607,7 @@ class SwapApp:
                 unlock_height=t.qsc_unlock_height,
                 refund_height=t.qsc_refund_height,
                 trusted_hash_link=True, expected_rate=buy,
-                eth_lock_tx=t.eth_lock_tx)
+                eth_lock_tx=t.eth_lock_tx, auto_accept=auto_accept)
             if (int(m.qsc_unlock_height) != int(t.qsc_unlock_height)
                     or int(m.qsc_refund_height) != int(t.qsc_refund_height)):
                 # The maker moved the QSC window forward (the order waited
@@ -1400,7 +1623,7 @@ class SwapApp:
             t.amount_eth_wei, t.amount_qsc_shor, t.qsc_lock_tx,
             t.qsc_lock_record_b64,
             eth_token=getattr(t, "eth_token", NATIVE_TOKEN),
-            trusted_hash_link=True, expected_rate=sell)
+            trusted_hash_link=True, expected_rate=sell, auto_accept=auto_accept)
 
     @staticmethod
     def _tx_terms(rec) -> dict:
@@ -1985,7 +2208,7 @@ class SwapApp:
                         # The ETH lock expired; only the taker can refund now.
                         continue
                     try:
-                        self._accept_locked(t)
+                        self._accept_locked(t, auto_accept=True)
                         log.info("auto-accepted swap %s", t.id[:12])
                     except Exception as exc:
                         log.warning("auto-accept %s failed: %s",
@@ -2215,8 +2438,13 @@ class SwapApp:
         height = self._qsc_height()
         if height is None or height >= int(m.qsc_refund_height):
             return
+        if getattr(self.cfg, "gas_topup_delay_until_unlock", False) and \
+                height < int(m.qsc_unlock_height):
+            return
         taker = bytes.fromhex(m.taker_qsc)
-        amount = self.maker.qsc_claim_topup(m.taker_qsc)
+        amount = self.maker.qsc_claim_topup_checked(m.taker_qsc)
+        if amount is None:
+            return  # unverifiable: defer, do not pay unconditionally
         if amount <= 0:
             m.gas_topup_skipped = True
             m.note("taker has enough QSC for the claim fee")
@@ -2359,7 +2587,9 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
                *, qsc=None, eth=None, settings=None, devnet_dir=None,
                start_worker=True, worker_interval=2.0, password=None,
                session_secret=None, cookie_secure=False, require_login=True,
-               allow_trusted_hash_link=None):
+               allow_trusted_hash_link=None, admin_origin=None,
+               require_admin_origin=None, require_vendor_manifest=None,
+               web_dir=None):
     # Fail closed before touching any state: a weak/default admin
     # password must not run at all. Unset disables password login.
     password = _validate_admin_password(password)
@@ -2375,6 +2605,61 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
             "(and serve the app behind TLS, see "
             "deploy/nginx-qsc-swap.conf); refusing to start a "
             "mainnet wallet with an insecure session cookie")
+    # M16: mainnet placeholders fail closed at startup. The shipped
+    # mainnet profile points at qsc-node.example.com and a public
+    # RPC; running real funds against either is never intended.
+    placeholder_problems = _mainnet_placeholder_problems(cfg)
+    if placeholder_problems:
+        raise ValueError(
+            "mainnet config is not ready: "
+            + "; ".join(placeholder_problems))
+    # M15: maker-desk origin separation. With an admin origin set,
+    # maker-only actions are refused on every other origin, so the
+    # maker key is only ever unlocked on the admin origin (separate
+    # subdomain or loopback port behind its own proxy/auth). Without
+    # one the desk shares the public taker origin: warn at startup
+    # (and again on maker login), or refuse when the operator set
+    # QSC_SWAP_REQUIRE_ADMIN_ORIGIN=1.
+    if admin_origin is None:
+        admin_origin = os.environ.get(ADMIN_ORIGIN_ENV)
+    admin_origin = _normalize_admin_origin(admin_origin)
+    if require_admin_origin is None:
+        require_admin_origin = (
+            os.environ.get(REQUIRE_ADMIN_ORIGIN_ENV) == "1")
+    if require_admin_origin and not admin_origin:
+        raise ValueError(
+            f"{REQUIRE_ADMIN_ORIGIN_ENV}=1 but {ADMIN_ORIGIN_ENV} is "
+            "not set; refusing to serve the maker desk on the "
+            "public origin (see docs/MAKER_DESK.md)")
+    if not admin_origin:
+        log.warning(
+            "*** WARNING: %s is not set: the maker desk shares the "
+            "public taker origin, so unlocking the maker key there "
+            "exposes it to any XSS/vendor compromise on that origin "
+            "(review M15). Set %s to a separate admin origin (or "
+            "http://127.0.0.1:<port> behind SSH/VPN) for production; "
+            "see docs/MAKER_DESK.md ***",
+            ADMIN_ORIGIN_ENV, ADMIN_ORIGIN_ENV)
+    # H9: vendor bundle integrity. A present manifest is always
+    # verified; QSC_SWAP_REQUIRE_VENDOR_MANIFEST=1 also refuses a
+    # missing/empty one (fail-closed deployment option).
+    web_root = Path(web_dir) if web_dir else WEB_DIR
+    if require_vendor_manifest is None:
+        require_vendor_manifest = (
+            os.environ.get(REQUIRE_VENDOR_MANIFEST_ENV) == "1")
+    vendor_problems = vendor_manifest_problems(
+        web_root, require=bool(require_vendor_manifest))
+    if vendor_problems:
+        raise ValueError(
+            "vendor JS integrity check failed: "
+            + "; ".join(vendor_problems))
+    if _load_vendor_manifest(web_root) is None:
+        log.warning(
+            "no %s: vendored JS under web/vendor/ is not pinned by "
+            "hash (review H9); generate it with "
+            "scripts/vendor_manifest.py and set %s=1 in production "
+            "(see docs/VENDOR.md)",
+            VENDOR_MANIFEST_NAME, REQUIRE_VENDOR_MANIFEST_ENV)
     core = SwapApp(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
                    qsc=qsc, eth=eth, settings=settings, devnet_dir=devnet_dir,
                    allow_trusted_hash_link=allow_trusted_hash_link)
@@ -2395,6 +2680,9 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
                       PERMANENT_SESSION_LIFETIME=core.SESSION_ABSOLUTE_TTL)
     auth_on = bool(require_login)
     core.auth_on = auth_on
+    core.admin_origin = admin_origin
+    core.web_dir = web_root
+    app.config["QSC_SWAP_ADMIN_ORIGIN"] = admin_origin
 
     # The Android MetaMask in-app browser does not send the session cookie on
     # some requests. The QSC login also returns a token in the login reply;
@@ -2438,6 +2726,28 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
             return jsonify({"error": "the password admin is read-only; "
                                      "log in with a QSC wallet for "
                                      "this action"}), 403
+        return None
+
+    def on_admin_origin():
+        """This request arrived on the maker-desk admin origin (M15)."""
+        return _request_on_admin_origin(
+            admin_origin, request.host,
+            forwarded_proto=request.headers.get("X-Forwarded-Proto", ""),
+            is_secure=request.is_secure, cookie_secure=cookie_secure)
+
+    def _maker_desk_denied():
+        """403 for maker-only actions off the admin origin, else None.
+
+        No admin origin configured keeps the legacy single-origin
+        desk (with the startup/login warnings); with one configured,
+        settings/accept/settle/dev-fund only work there, even for a
+        valid maker session minted on the public origin.
+        """
+        if admin_origin and not on_admin_origin():
+            return jsonify({
+                "error": "the maker desk is only available on the "
+                         "admin origin; open it there to unlock the "
+                         "maker key"}), 403
         return None
 
     def is_loopback():
@@ -2760,6 +3070,19 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
         session["auth"] = True
         session["login_kind"] = "qsc"
         session["sid"] = sid
+        if core.is_maker({"qsc": ident["qsc"]}) and not on_admin_origin():
+            # M15: the maker key was just unlocked in a browser on
+            # an origin that is not the admin origin. With no admin
+            # origin configured that is the public taker origin.
+            log.warning(
+                "*** WARNING: maker key unlocked on a non-admin "
+                "origin (host %s); %s. Unlock the maker wallet only "
+                "on the admin origin (docs/MAKER_DESK.md) ***",
+                request.host,
+                ("maker-desk actions will be refused here"
+                 if admin_origin else
+                 f"{ADMIN_ORIGIN_ENV} is not set, so this is the "
+                 "public taker origin"))
         return jsonify({"ok": True, "address": ident["qaddress"],
                         "scheme": ident["scheme"], "token": sid})
 
@@ -2811,31 +3134,52 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
 
     @app.get("/")
     def index():
-        return send_from_directory(WEB_DIR, "index.html")
+        # H9: inject Subresource Integrity for vendored scripts from
+        # web/vendor-manifest.json, so a tampered bundle is refused
+        # by the browser even if it was swapped after startup. The
+        # manifest is verified at startup (and always when present);
+        # without one the page is served as-is for local dev.
+        html = (web_root / "index.html").read_text()
+        for src, integrity in _vendor_integrity_map(web_root).items():
+            html = html.replace(
+                f'<script src="{src}"></script>',
+                f'<script src="{src}" integrity="{integrity}" '
+                'crossorigin="anonymous"></script>')
+        return html, 200, {"Content-Type": "text/html; charset=utf-8"}
+
+    @app.get("/" + VENDOR_MANIFEST_NAME)
+    def vendor_manifest():
+        # Public hashes only; app.js uses this to pin the lazily
+        # loaded Coinbase bundle the same way.
+        manifest = _load_vendor_manifest(web_root)
+        if manifest is None:
+            return jsonify({"version": 1, "algorithm": "sha384",
+                            "files": {}})
+        return jsonify(manifest)
 
     @app.get("/app.js")
     def app_js():
-        return send_from_directory(WEB_DIR, "app.js")
+        return send_from_directory(web_root, "app.js")
 
     @app.get("/i18n.js")
     def i18n_js():
-        return send_from_directory(WEB_DIR, "i18n.js")
+        return send_from_directory(web_root, "i18n.js")
 
     @app.get("/qsc_wallet.js")
     def qsc_wallet_js():
-        return send_from_directory(WEB_DIR, "qsc_wallet.js")
+        return send_from_directory(web_root, "qsc_wallet.js")
 
     @app.get("/qsc_keys.js")
     def qsc_keys_js():
-        return send_from_directory(WEB_DIR, "qsc_keys.js")
+        return send_from_directory(web_root, "qsc_keys.js")
 
     @app.get("/styles.css")
     def styles_css():
-        return send_from_directory(WEB_DIR, "styles.css")
+        return send_from_directory(web_root, "styles.css")
 
     @app.get("/vendor/<path:name>")
     def vendor_file(name):
-        return send_from_directory(WEB_DIR / "vendor", name)
+        return send_from_directory(web_root / "vendor", name)
 
     def wallet_app_open(fetch_intent, param):
         # M13: unauthenticated and (for cb-open) makes an outbound
@@ -2883,6 +3227,13 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
         def status_with_auth():
             out = core.status(current_user(), admin=is_admin())
             out["auth"] = auth_on
+            # M15: let the page hide the maker desk (and warn) when
+            # it is pinned to a separate admin origin. The origin
+            # itself is not disclosed to takers.
+            out["maker_desk"] = {
+                "separate_origin": bool(admin_origin),
+                "on_admin_origin": on_admin_origin(),
+            }
             return out
         return run(status_with_auth)
 
@@ -2920,8 +3271,12 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
         if _expensive_limited("swap-action", 60, 180):
             return _too_many("swap actions")
         user = current_user()
-        if action in ("accept", "settle") and not core.is_maker(user):
-            return jsonify({"error": "maker only"}), 403
+        if action in ("accept", "settle"):
+            denied = _maker_desk_denied()
+            if denied is not None:
+                return denied
+            if not core.is_maker(user):
+                return jsonify({"error": "maker only"}), 403
         handlers = {"accept": core.accept,
                     "claim": lambda i: core.claim(
                         i, user, _body_or_400()),
@@ -2948,7 +3303,7 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
 
     @app.post("/api/settings")
     def api_settings():
-        denied = _admin_read_only()
+        denied = _admin_read_only() or _maker_desk_denied()
         if denied is not None:
             return denied
         if _expensive_limited("settings", 30, 90):
@@ -2960,7 +3315,7 @@ def create_app(cfg, state_dir, taker_qsc, taker_eth, maker_qsc, maker_eth,
 
     @app.post("/api/dev/fund")
     def api_fund():
-        denied = _admin_read_only()
+        denied = _admin_read_only() or _maker_desk_denied()
         if denied is not None:
             return denied
         if _expensive_limited("dev-fund", 10, 30):
@@ -3060,6 +3415,11 @@ def main(argv=None) -> int:
                         default=int(env.get("QSC_SWAP_PORT", "8090")))
     parser.add_argument("--no-auto-maker", action="store_true",
                         help="the maker desk does not accept orders by itself")
+    parser.add_argument(
+        "--admin-origin", default=env.get(ADMIN_ORIGIN_ENV),
+        help="separate maker-desk origin, e.g. "
+             "https://admin.swap.example.com or http://127.0.0.1:8091 "
+             "(M15; see docs/MAKER_DESK.md)")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -3076,7 +3436,8 @@ def main(argv=None) -> int:
     app = create_app(cfg, args.state_dir, tq, te, mq, me,
                      settings=overrides, devnet_dir=args.devnet_dir,
                      password=password, cookie_secure=cookie_secure,
-                     allow_trusted_hash_link=_trusted_hash_link_opt_in())
+                     allow_trusted_hash_link=_trusted_hash_link_opt_in(),
+                     admin_origin=args.admin_origin)
     print(f"QSC <-> ETH swap app: http://{args.host}:{args.port} "
           f"(network {cfg.name}, login on)", flush=True)
     app.run(host=args.host, port=args.port, threaded=True, use_reloader=False)
@@ -3095,7 +3456,8 @@ def create_app_from_env():
     return create_app(cfg, state_dir, tq, te, mq, me,
                       password=env.get("QSC_SWAP_PASSWORD") or None,
                       cookie_secure=env.get("QSC_SWAP_COOKIE_SECURE") == "1",
-                      allow_trusted_hash_link=_trusted_hash_link_opt_in())
+                      allow_trusted_hash_link=_trusted_hash_link_opt_in(),
+                      admin_origin=env.get(ADMIN_ORIGIN_ENV))
 
 
 if __name__ == "__main__":

@@ -45,7 +45,15 @@
     "require_expected_rate": false,
     "require_quote_id": false,
     "inventory_reservation_ttl_seconds": 1800,
-    "stuck_settle_max_attempts": 5
+    "stuck_settle_max_attempts": 5,
+    "max_open_swaps_per_user": 0,
+    "max_t1_seconds": 3600,
+    "max_t2_seconds": 1800,
+    "maker_auto_accept": true,
+    "maker_accept_expiry_seconds": 0,
+    "gas_topup_max_shor": "1000000000",
+    "gas_topup_delay_until_unlock": false,
+    "garden_lock_sign_ttl_seconds": 900
   },
   "sepolia": {
     "eth_chain_id": 11155111,
@@ -99,7 +107,15 @@
     "require_expected_rate": false,
     "require_quote_id": false,
     "inventory_reservation_ttl_seconds": 1800,
-    "stuck_settle_max_attempts": 5
+    "stuck_settle_max_attempts": 5,
+    "max_open_swaps_per_user": 3,
+    "max_t1_seconds": 14400,
+    "max_t2_seconds": 7200,
+    "maker_auto_accept": true,
+    "maker_accept_expiry_seconds": 3600,
+    "gas_topup_max_shor": "10000000000",
+    "gas_topup_delay_until_unlock": true,
+    "garden_lock_sign_ttl_seconds": 900
   },
   "mainnet": {
     "eth_chain_id": 1,
@@ -156,6 +172,14 @@
     "require_expected_rate": true,
     "require_quote_id": true,
     "inventory_reservation_ttl_seconds": 1800,
-    "stuck_settle_max_attempts": 5
+    "stuck_settle_max_attempts": 5,
+    "max_open_swaps_per_user": 3,
+    "max_t1_seconds": 14400,
+    "max_t2_seconds": 7200,
+    "maker_auto_accept": false,
+    "maker_accept_expiry_seconds": 3600,
+    "gas_topup_max_shor": "10000000000",
+    "gas_topup_delay_until_unlock": true,
+    "garden_lock_sign_ttl_seconds": 900
   }
 }

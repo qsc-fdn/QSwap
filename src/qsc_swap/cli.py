@@ -31,14 +31,36 @@ def _qsc_key(args):
     return load_qsc_key(args.qsc_key)
 
 
+ETH_KEY_ENV = "QSC_SWAP_ETH_KEY"
+
+
 def _eth_key(args):
+    """ETH signing key from a key file or the environment (M1).
+
+    There is deliberately no ``--eth-key`` argv option: argv is
+    visible in ``ps`` output and shell history. Set
+    ``QSC_SWAP_ETH_KEY`` (``ETH_PRIVATE_KEY`` is still accepted for
+    compatibility) or pass ``--eth-key-file`` pointing at a JSON
+    file with a ``private_key`` field, or a file containing only the
+    hex key. The key itself is never printed.
+    """
     if getattr(args, "eth_key_file", None):
-        data = json.loads(open(args.eth_key_file).read())
-        return Account.from_key(data["private_key"])
-    raw = getattr(args, "eth_key", None) or os.environ.get("ETH_PRIVATE_KEY")
+        text = open(args.eth_key_file).read().strip()
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        raw = data.get("private_key") if isinstance(data, dict) else text
+        if not raw:
+            raise SystemExit("--eth-key-file has no private_key")
+        return Account.from_key(str(raw).strip())
+    raw = (os.environ.get(ETH_KEY_ENV)
+           or os.environ.get("ETH_PRIVATE_KEY"))
     if not raw:
-        raise SystemExit("--eth-key or --eth-key-file is required")
-    return Account.from_key(raw)
+        raise SystemExit(
+            f"{ETH_KEY_ENV} or --eth-key-file is required "
+            "(--eth-key on argv was removed: argv leaks via ps/history)")
+    return Account.from_key(raw.strip())
 
 
 def _build(args):
@@ -67,6 +89,13 @@ def _build(args):
     if getattr(args, "eth_htlc_codehash", None):
         cfg.eth_htlc_codehash = \
             args.eth_htlc_codehash.lower().removeprefix("0x")
+    # M16: same mainnet placeholder guard as the web app, before any
+    # chain object (or key) is touched.
+    from .webapp import _mainnet_placeholder_problems
+    problems = _mainnet_placeholder_problems(cfg)
+    if problems:
+        raise SystemExit("mainnet config is not ready: "
+                         + "; ".join(problems))
     qsc = build_qsc_chain(cfg)
     eth = build_eth_htlc(cfg, _state_dir(args))
     engine = SwapEngine(qsc, eth, SwapStore(_state_dir(args)), cfg,
@@ -77,8 +106,9 @@ def _build(args):
 # Record fields that must never reach stdout/logs (M1): the swap
 # secret and the signed raw ETH lock tx. show/settle/refund/claim
 # print the record through _print, so redact centrally here.
-_REDACTED_FIELDS = {"secret_hex", "eth_lock_raw", "private_key",
-                    "secret_key"}
+_REDACTED_FIELDS = {"secret_hex", "secret", "eth_lock_raw",
+                    "private_key", "secret_key", "sk", "mnemonic",
+                    "seed", "password", "session_secret", "token"}
 
 
 def _redacted(obj):
@@ -116,7 +146,9 @@ def _order_json(record) -> dict:
 
 
 def _write_order(path: str | None, payload: dict) -> None:
-    text = json.dumps(payload, indent=2)
+    # Orders carry hashlocks only, never the secret; redact anyway so
+    # a future field cannot leak it to stdout or the order file (M1).
+    text = json.dumps(_redacted(payload), indent=2)
     if path:
         with open(path, "w") as fh:
             fh.write(text)
@@ -136,7 +168,8 @@ def cmd_keygen(args):
 def cmd_address(args):
     key = _qsc_key(args)
     out = {"qsc_address": key.qaddress, "qsc_address_hex": key.address.hex()}
-    if args.eth_key or args.eth_key_file or os.environ.get("ETH_PRIVATE_KEY"):
+    if (args.eth_key_file or os.environ.get(ETH_KEY_ENV)
+            or os.environ.get("ETH_PRIVATE_KEY")):
         out["eth_address"] = _eth_key(args).address
     _print(out)
 
@@ -320,20 +353,28 @@ def cmd_list(args):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="qsc-swap",
+    # allow_abbrev=False everywhere: otherwise "--eth-key <hex>"
+    # would still parse as an abbreviation of --eth-key-file (M1).
+    p = argparse.ArgumentParser(prog="qsc-swap", allow_abbrev=False,
                                 description="QSC <-> ETH atomic swap MVP")
     p.add_argument("--version", action="version", version=__version__)
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(
+        dest="cmd", required=True,
+        parser_class=lambda **kw: argparse.ArgumentParser(
+            allow_abbrev=False, **kw))
 
-    g = argparse.ArgumentParser(add_help=False)
+    g = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     g.add_argument("--network", default="sepolia")
     g.add_argument("--config", default=None)
     g.add_argument("--state-dir", default=None)
     g.add_argument("--qsc-node", default=None)
     g.add_argument("--eth-rpc", default=None)
     g.add_argument("--qsc-key", default=None)
-    g.add_argument("--eth-key", default=None)
-    g.add_argument("--eth-key-file", default=None)
+    # No --eth-key: a private key on argv leaks via ps/shell history
+    # (M1). Use QSC_SWAP_ETH_KEY or --eth-key-file.
+    g.add_argument("--eth-key-file", default=None,
+                   help="JSON {\"private_key\": ...} or raw hex key file; "
+                   "or set QSC_SWAP_ETH_KEY")
     g.add_argument("--qsc-grpc-tls", action="store_true",
                    help="use TLS for the QSC node gRPC channel")
     g.add_argument("--qsc-grpc-ca-file", default=None,
