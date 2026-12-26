@@ -67,7 +67,7 @@
         "min_amount": "0.1",
         "label": "USDC",
         "max_amount": "10500",
-        "codehash": "",
+        "codehash": "cd3f29e2ea9c61dadd48bfeaf8b2884b6de9dfee7bf45329452c4c33d0868ceb",
         "htlc_codehash": ""
       },
       "USDT": {
@@ -76,7 +76,7 @@
         "min_amount": "0.1",
         "label": "USDT (test)",
         "max_amount": "10500",
-        "codehash": "",
+        "codehash": "a00a60e823da8e767c96c1a315974b67ad784f05aed76cd9f0d5de5b24028ca7",
         "htlc_codehash": ""
       }
     },
@@ -91,7 +91,7 @@
     "qsc_confirm_margin_blocks": 12,
     "gas_topup_shor": "10000000000",
     "eth_expected_chain_id": 11155111,
-    "eth_htlc_codehash": "",
+    "eth_htlc_codehash": "d7c01470dda439ba7cc27db2c0a8a1e6dfc34cf7047f9d59eceeeff2b394a216",
     "require_htlc_codehash": false,
     "qsc_expected_network_id": "",
     "qsc_expected_genesis_hash": "",
@@ -131,8 +131,8 @@
         "label": "USDC",
         "htlc": "0x5fA58e4E89c85B8d678Ade970bD6afD4311aF17E",
         "max_amount": "10500",
-        "codehash": "",
-        "htlc_codehash": ""
+        "codehash": "d80d4b7c890cb9d6a4893e6b52bc34b56b25335cb13716e0d1d31383e6b41505",
+        "htlc_codehash": "74231b7204fba51d191d11d01a47cc98749bd623ab397aafe5916be85bb36ab5"
       },
       "USDT": {
         "address": "0xdAC17F958D2ee523a2206206994597C13D831ec7",
@@ -141,8 +141,8 @@
         "label": "USDT",
         "htlc": "0xCF5E5e28848cFe779f7Fb711C57857Cb3b144A19",
         "max_amount": "10500",
-        "codehash": "",
-        "htlc_codehash": ""
+        "codehash": "b44fb4e949d0f78f87f79ee46428f23a2a5713ce6fc6e0beb3dda78c2ac1ea55",
+        "htlc_codehash": "1504dc3380dec7ed8aee4aa262b415ba2de05b5630d6612ce2d39f4427640e74"
       }
     },
     "qsc_node": "qsc-node.example.com:19009",
@@ -159,7 +159,7 @@
     "eth_htlc_codehash": "",
     "require_htlc_codehash": true,
     "qsc_expected_network_id": "",
-    "qsc_expected_genesis_hash": "",
+    "qsc_expected_genesis_hash": "d87c255152c7100a42ede40210c61c94574087fe48ec18e3dc7778af7a0977f7",
     "qsc_expected_chain_id": "",
     "require_qsc_chain_pin": true,
     "qsc_grpc_tls": false,
