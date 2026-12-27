@@ -340,12 +340,13 @@ QuantaSwap `HTLCv3` Sepolia address, the public Sepolia RPC
 `devnet` points at a local QSC devnet gRPC port (`127.0.0.1:19319`) and an
 anvil fork of Sepolia (`http://127.0.0.1:8546`) with short timeouts.
 `mainnet` ships with a public Ethereum RPC
-(`https://ethereum-rpc.publicnode.com`) and a placeholder QSC node
-address (`qsc-node.example.com`) — both are placeholders, and the
-app and CLI **refuse to start on mainnet** until they are replaced
-with operator endpoints (`--qsc-node`/`QSC_SWAP_QSC_NODE`,
-`--eth-rpc`/`QSC_SWAP_ETH_RPC`; a public RPC needs the explicit
-`QSC_SWAP_ALLOW_PUBLIC_RPC=1` opt-in). It has the real USDC/USDT
+(`https://ethereum-rpc.publicnode.com`) and the QSC mainnet node at
+`shorqs.com:443` over TLS (`qsc_grpc_tls: true`; the node's genesis
+hash is pinned). The Ethereum RPC is a placeholder, and the app and
+CLI **refuse to start on mainnet** until it is replaced
+(`--eth-rpc`/`QSC_SWAP_ETH_RPC`; a public RPC needs the explicit
+`QSC_SWAP_ALLOW_PUBLIC_RPC=1` opt-in). `--qsc-node`/`QSC_SWAP_QSC_NODE`
+still overrides the QSC node if needed. It has the real USDC/USDT
 addresses. It
 uses Garden Finance's audited per-token HTLC contracts
 (`eth_htlc_adapter: garden`): USDC `0x5fA58e4E89c85B8d678Ade970bD6afD4311aF17E`,
@@ -371,7 +372,10 @@ in `<state>/eth_orders.json`. The adapter does not support native ETH.
   `qsc_expected_chain_id` (mainnet requires at least one). Mainnet refuses
   plain gRPC: set `qsc_grpc_tls` (plus `qsc_grpc_tls_ca_file` /
   `qsc_grpc_tls_server_name` for a private CA), or explicitly set
-  `qsc_allow_insecure_grpc` only for a same-host/trusted-network node.
+  `qsc_allow_insecure_grpc` only for a node on the same host (loopback).
+  Plain gRPC to a loopback node logs an info line; plain gRPC to any
+  other host logs a warning, because the network path can read or
+  change the traffic.
   Web env equivalents: `QSC_SWAP_QSC_GRPC_TLS=1`,
   `QSC_SWAP_QSC_GRPC_CA_FILE`, `QSC_SWAP_QSC_ALLOW_INSECURE_GRPC=1`,
   `QSC_SWAP_QSC_EXPECTED_*`, `QSC_SWAP_ETH_HTLC_CODEHASH`. CLI flags:

@@ -145,7 +145,7 @@
         "htlc_codehash": "1504dc3380dec7ed8aee4aa262b415ba2de05b5630d6612ce2d39f4427640e74"
       }
     },
-    "qsc_node": "qsc-node.example.com:19009",
+    "qsc_node": "shorqs.com:443",
     "qsc_block_interval": 60,
     "qsc_keccak512_height": 3200,
     "qsc_confirmations": 5,
@@ -162,7 +162,7 @@
     "qsc_expected_genesis_hash": "d87c255152c7100a42ede40210c61c94574087fe48ec18e3dc7778af7a0977f7",
     "qsc_expected_chain_id": "",
     "require_qsc_chain_pin": true,
-    "qsc_grpc_tls": false,
+    "qsc_grpc_tls": true,
     "qsc_grpc_tls_ca_file": "",
     "qsc_grpc_tls_server_name": "",
     "qsc_allow_insecure_grpc": false,

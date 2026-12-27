@@ -112,9 +112,9 @@ def test_require_admin_origin_fails_closed(tmp_path, monkeypatch):
 
 def test_mainnet_placeholder_detection(monkeypatch):
     monkeypatch.delenv("QSC_SWAP_ALLOW_PUBLIC_RPC", raising=False)
-    cfg = load_config("mainnet")  # shipped placeholders
+    cfg = load_config("mainnet")  # shipped: real QSC node, public RPC
     problems = _mainnet_placeholder_problems(cfg)
-    assert any("example.com" in p for p in problems)
+    assert not any("QSC node" in p for p in problems)
     assert any("public RPC" in p for p in problems)
     # Real operator endpoints pass.
     cfg.qsc_node = "qsc-node.qsc-foundation.org:19009"

@@ -184,6 +184,27 @@ class _PubKey:
 _GRPC_MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 
 
+def _target_host(target: str) -> str:
+    host = str(target).strip()
+    if "://" in host:
+        host = host.split("://", 1)[1]
+    host = host.split("/", 1)[0]
+    if host.startswith("["):
+        return host[1:].split("]", 1)[0]
+    return host.rsplit(":", 1)[0] if ":" in host else host
+
+
+def _is_loopback_target(target: str) -> bool:
+    """True when the node target is on this machine (loopback)."""
+    host = _target_host(target)
+    if host.lower() in ("localhost",):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _channel_options(target: str):
     """gRPC channel options for a node target.
 
@@ -195,20 +216,7 @@ def _channel_options(target: str):
     proxy explicitly for loopback only; remote targets keep the
     ambient proxy behaviour.
     """
-    host = str(target).strip()
-    if "://" in host:
-        host = host.split("://", 1)[1]
-    host = host.split("/", 1)[0]
-    if host.startswith("["):
-        host = host[1:].split("]", 1)[0]
-    else:
-        host = host.rsplit(":", 1)[0] if ":" in host else host
-    loopback = host.lower() in ("localhost",)
-    if not loopback:
-        try:
-            loopback = ipaddress.ip_address(host).is_loopback
-        except ValueError:
-            loopback = False
+    loopback = _is_loopback_target(target)
     # GetAddressState for a busy address grows with its history (a
     # long-running devnet validator already returns ~10 MB).  The gRPC
     # default 4 MB receive limit then fails with RESOURCE_EXHAUSTED,
@@ -265,11 +273,24 @@ class QscChain:
                 "for a node on the same host / trusted private "
                 "network. Refusing to start with plain gRPC.")
         if self.production and not self.tls:
-            log.warning(
-                "*** WARNING: mainnet QSC gRPC is INSECURE "
-                "(qsc_allow_insecure_grpc=true): the node endpoint "
-                "can lie about chain state and sees claim secrets. "
-                "Only safe for a same-host/trusted-network node. ***")
+            if _is_loopback_target(target):
+                # Same-host node: the plaintext traffic never leaves
+                # this machine, so a network attacker cannot read or
+                # change it. Other local processes still can.
+                log.info(
+                    "mainnet QSC gRPC is plaintext to the node on this "
+                    "host (%s): the traffic stays on this machine "
+                    "(qsc_allow_insecure_grpc=true). Other local "
+                    "processes can still read it; set qsc_grpc_tls=true "
+                    "to encrypt it.", target)
+            else:
+                log.warning(
+                    "*** WARNING: mainnet QSC gRPC is not encrypted "
+                    "(qsc_allow_insecure_grpc=true) and the node %s is "
+                    "not on this host: a host on the network path can "
+                    "read or change the traffic, including claim "
+                    "secrets. Use TLS, or a node on this host. ***",
+                    target)
         if self.tls:
             root_certs = None
             if tls_ca_file:

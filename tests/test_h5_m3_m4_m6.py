@@ -3,6 +3,7 @@
 See ~/workspace/qswap-review/QSWAP-REVIEW.md items H5/M3/M4/M6.
 """
 import json
+import logging
 import threading
 
 import pytest
@@ -62,7 +63,8 @@ def test_config_pin_and_cap_defaults():
     assert mainnet.eth_expected_chain_id == 1
     assert mainnet.require_htlc_codehash is True
     assert mainnet.require_qsc_chain_pin is True
-    assert mainnet.qsc_grpc_tls is False
+    assert mainnet.qsc_node == "shorqs.com:443"
+    assert mainnet.qsc_grpc_tls is True
     assert mainnet.qsc_allow_insecure_grpc is False
     assert mainnet.require_expected_rate is True
     assert mainnet.require_quote_id is True
@@ -183,6 +185,27 @@ def test_qsc_production_insecure_grpc_refused():
              allow_insecure_grpc=True)
 
 
+def test_qsc_plaintext_warning_matches_host(caplog):
+    # A node on this machine: info only, no scary network warning.
+    with caplog.at_level(logging.WARNING, logger="qsc_swap.qsc_side"):
+        QscChain("127.0.0.1:19009", keccak512_height=3200,
+                 production=True, allow_insecure_grpc=True)
+        QscChain("[::1]:19009", keccak512_height=3200,
+                 production=True, allow_insecure_grpc=True)
+        QscChain("localhost:19009", keccak512_height=3200,
+                 production=True, allow_insecure_grpc=True)
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    # A remote node: warn that the network path can read/change traffic.
+    with caplog.at_level(logging.WARNING, logger="qsc_swap.qsc_side"):
+        QscChain("node.example.com:19009", keccak512_height=3200,
+                 production=True, allow_insecure_grpc=True)
+    warns = [r.getMessage() for r in caplog.records
+             if r.levelno >= logging.WARNING]
+    assert len(warns) == 1
+    assert "not on this host" in warns[0]
+    assert "claim secrets" in warns[0]
+
+
 def test_qsc_tls_channel_used(monkeypatch):
     import qsc_swap.qsc_side as qsc_side
     calls = {}
@@ -229,11 +252,16 @@ def test_qsc_chain_pins_verified():
 
 def test_build_qsc_chain_mainnet_fails_closed():
     cfg = load_config("mainnet")
+    chain = build_qsc_chain(cfg)  # TLS by default; constructs only
+    assert chain.tls is True
+    assert chain.require_chain_pin is True
+    # Without TLS, plain gRPC is refused unless explicitly allowed.
+    cfg.qsc_grpc_tls = False
     with pytest.raises(ValueError, match="not encrypted"):
         build_qsc_chain(cfg)
     cfg.qsc_allow_insecure_grpc = True
-    chain = build_qsc_chain(cfg)  # constructs; pin enforced on use
-    assert chain.require_chain_pin is True
+    chain = build_qsc_chain(cfg)
+    assert chain.tls is False
 
 
 def test_qsc_check_settle_tx_real_adapter():
