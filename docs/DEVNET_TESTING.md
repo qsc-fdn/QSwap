@@ -38,7 +38,6 @@ Funded accounts (see `$W/funded.json`):
   `funded.json`, `tester_eth.key`).
 - QSC accounts: taker `QdDE69…bBD76F`, maker `Q2094B…A0b05`, tester
   `Q8A91E…625651` (`tester_qsc.json`); taker 20000 QSC, maker ~21540 QSC.
-- User's MetaMask account used in manual tests: `0x8d3925f59848E7e1d72127c1103A9ecdF5FEA382`.
 - Contracts/tokens: HTLC `0xCD5Aa74452cC29e73C6e52591b3b54D775C683e4`,
   USDC `0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238`,
   USDT `0x027847Dc41C7a3198a28B9c7B27B5a0BC5bD23A0`.
@@ -81,7 +80,7 @@ Checks after start (all must pass before the user tests):
 curl -s -X POST http://127.0.0.1:8650 -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}'      # 0xaa36a8
 curl -s -X POST http://127.0.0.1:8650 -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x8d3925f59848E7e1d72127c1103A9ecdF5FEA382","latest"]}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0a6EB5A6002Ef35467832DEc6C1eC30bCdD18ac9","latest"]}'
 # expect 0x4563918244f40000 (5 ETH); token balanceOf must be 5000000000 (USDC) / 10000000000 (USDT)
 ```
 

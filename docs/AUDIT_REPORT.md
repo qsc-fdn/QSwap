@@ -13,7 +13,7 @@
 | ID | Severity | Title | Status |
 |----|----------|-------|--------|
 | C1 | Critical | Responder cannot check that the two hashlocks use the same secret | fixed |
-| H1 | High | Server holds taker secrets (custodial); README claim is wrong | mitigated (documented, still custodial) |
+| H1 | High | Server holds taker secrets (custodial); README claim is wrong | fixed (browser taker makes the secret; legacy server wallet/CLI documented as custodial) |
 | H2 | High | Long wait inside the global lock (denial of service) | fixed |
 | H3 | High | Read endpoints return all users' swaps | fixed |
 | H4 | High | Password login gets maker and owner rights | fixed |
@@ -24,7 +24,7 @@
 | M4 | Medium | `maker_settle_a` accepts either hash, not both | fixed |
 | M5 | Medium | Address tx index scan is limited to 5 pages | fixed |
 | M6 | Medium | Session cookie can exceed browser size limit | fixed |
-| M7 | Medium | `dev_fund` open to any logged-in user; wallet create returns the seed | partly fixed (wallet create runs on the server; see 2026-12-24 review) |
+| M7 | Medium | `dev_fund` open to any logged-in user; wallet create returns the seed | fixed (dev_fund is maker or loopback only; wallet create is browser-only) |
 | M8 | Medium | Pending QSC request popped before submit; RPC calls inside lock; float prices; private QSC fields | fixed |
 
 ## Critical
@@ -67,6 +67,9 @@
   secret must be generated in WebCrypto and never sent to a server.
 - Fix: generate the secret in the browser, or correct the docs and accept the
   custodial model.
+- Update (2026-12-31): browser takers now make the secret in the browser
+  (see H-C). The legacy server taker wallet (login off) and the CLI stay
+  custodial, and the README says so. Closed as fixed.
 
 ### H2 — Long wait inside the global lock (denial of service)
 - Where: `webapp.py` (`SwapApp.submitted`).
@@ -147,6 +150,9 @@
   `wallet_create` makes the key on the server and returns `hexseed`, and the
   endpoint is unauthenticated.
 - Fix: restrict both (maker or loopback); generate keys in the browser.
+- Update (2026-12-31): `/api/dev/fund` now allows only the maker or a
+  loopback client. `/api/swap-wallet/create` and `recover` are removed; the
+  browser makes the key (see H-B). Closed as fixed.
 
 ### M8 — Smaller issues
 - `submitted` pops the pending QSC request before submit; a bad signature or a
